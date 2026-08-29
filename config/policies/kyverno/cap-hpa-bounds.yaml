@@ -10,6 +10,16 @@
 # The denial message carries the ENGINE rule id (replica-cap) so a Python
 # pre-flight denial and a server-side denial read identically.
 #
+# NOTE: every arithmetic operand is wrapped in to_number(to_string(...)).
+# Live on Kyverno v1.13.4 (kind, K8s 1.34) the unwrapped expression failed with
+# "invalid operand" on EVERY HPA update, denying in-cap changes too. Cause:
+# Kyverno's subtract/divide accept only floats and quantity strings, and after
+# each evaluated validate rule Kyverno re-adds request.object from the
+# unstructured resource, where whole numbers are int64 — so the SECOND rule of
+# this policy always saw int64 bounds (nothing HPA-specific). The string
+# round-trip normalises any numeric representation to a float, whatever ran
+# before; cap-replica-change.yaml carries the same wrapping for the same reason.
+#
 # NOTE: keep the 0.5 threshold in sync with config/policies/engine.yaml.
 # tests/test_manifests.py::test_hpa_bounds_cap_matches_engine_config fails the
 # build if this value drifts from the engine's max_replica_pct_change.
@@ -52,9 +62,9 @@ spec:
           conditions:
             any:
               - key: >-
-                  {{ divide(abs(subtract(request.object.spec.minReplicas || `1`,
-                  request.oldObject.spec.minReplicas || `1`)),
-                  request.oldObject.spec.minReplicas || `1`) }}
+                  {{ divide(abs(subtract(to_number(to_string(request.object.spec.minReplicas || `1`)),
+                  to_number(to_string(request.oldObject.spec.minReplicas || `1`)))),
+                  to_number(to_string(request.oldObject.spec.minReplicas || `1`))) }}
                 operator: GreaterThan
                 value: 0.5
     - name: bound-max-replicas-percentage
@@ -82,8 +92,8 @@ spec:
           conditions:
             any:
               - key: >-
-                  {{ divide(abs(subtract(request.object.spec.maxReplicas,
-                  request.oldObject.spec.maxReplicas)),
-                  request.oldObject.spec.maxReplicas) }}
+                  {{ divide(abs(subtract(to_number(to_string(request.object.spec.maxReplicas)),
+                  to_number(to_string(request.oldObject.spec.maxReplicas)))),
+                  to_number(to_string(request.oldObject.spec.maxReplicas))) }}
                 operator: GreaterThan
                 value: 0.5

@@ -7,8 +7,10 @@ enforcement layer honest without a live Kyverno install.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from chaosagent.config import load_policy_config
@@ -155,6 +157,32 @@ def test_hpa_bounds_cap_matches_engine_config() -> None:
             f"{rule['name']} must deny when the ratio is GreaterThan {cap}; "
             f"found conditions: {conditions}"
         )
+
+
+@pytest.mark.parametrize("policy_file", ["cap-hpa-bounds.yaml", "cap-replica-change.yaml"])
+def test_cap_policies_coerce_every_arithmetic_operand(policy_file: str) -> None:
+    # Live on Kyverno 1.13.4 cap-hpa-bounds denied EVERY HPA update: after each
+    # evaluated validate rule Kyverno re-adds request.object with whole numbers
+    # as int64, which its subtract/divide reject ("invalid operand"), so the
+    # policy's second rule always failed. No unit test could see that; pin the
+    # fix's shape instead: every request field an arithmetic call reads is
+    # wrapped in to_number(to_string(...)) in BOTH cap policies, so dropping the
+    # coercion on one operand fails the build rather than the next live patch.
+    docs = _docs(KYVERNO_DIR / policy_file)
+    policy = next(d for d in docs if d.get("kind") == "ClusterPolicy")
+    operand_re = re.compile(r"(?:to_number\(to_string\()?request\.(?:old)?[oO]bject\.spec\.\w+")
+    for rule in policy["spec"]["rules"]:
+        conditions = rule["validate"]["deny"].get("conditions")
+        if not conditions:
+            continue  # e.g. deny-unbounded-scale-from-zero: preconditions only
+        for condition in conditions["any"]:
+            key = " ".join(str(condition["key"]).split())
+            operands = operand_re.findall(key)
+            assert operands, f"{rule['name']}: no request fields found in {key!r}"
+            for operand in operands:
+                assert operand.startswith("to_number(to_string("), (
+                    f"{rule['name']}: operand {operand!r} is not coerced in {key!r}"
+                )
 
 
 def test_litmus_write_grant_ships_with_the_litmus_gate() -> None:

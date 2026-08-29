@@ -8,6 +8,12 @@
 # On the scale subresource, request.object is a Scale whose spec.replicas is the
 # same JMESPath, so one rule covers both.
 #
+# NOTE: every arithmetic operand is wrapped in to_number(to_string(...)), as in
+# cap-hpa-bounds.yaml: after each evaluated validate rule Kyverno (v1.13)
+# re-adds request.object with whole numbers as int64, which its subtract/divide
+# reject ("invalid operand"). This rule has only ever run first in a request, so
+# it never hit that; the coercion removes the dependence on rule order.
+#
 # NOTE: keep the 0.5 threshold in sync with config/policies/engine.yaml.
 # tests/test_manifests.py::test_replica_cap_matches_engine_config fails the build
 # if this value drifts from the engine's max_replica_pct_change.
@@ -53,8 +59,9 @@ spec:
           conditions:
             any:
               - key: >-
-                  {{ divide(abs(subtract(request.object.spec.replicas,
-                  request.oldObject.spec.replicas)), request.oldObject.spec.replicas) }}
+                  {{ divide(abs(subtract(to_number(to_string(request.object.spec.replicas)),
+                  to_number(to_string(request.oldObject.spec.replicas)))),
+                  to_number(to_string(request.oldObject.spec.replicas))) }}
                 operator: GreaterThan
                 value: 0.5
     - name: deny-unbounded-scale-from-zero
