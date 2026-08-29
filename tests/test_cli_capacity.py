@@ -322,6 +322,18 @@ def test_recommend_rejects_a_malformed_workload(
     assert "deployment/<name>" in capsys.readouterr().err
 
 
+def test_recommend_rejects_a_namespace_that_is_not_a_dns_label(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # --namespace goes straight into PromQL and the OpenCost filter; the spec
+    # path validates it at the model, the CLI path must refuse it here.
+    settings = CapacitySettings(
+        target_id="kind-local", namespace='boutique",x="', workload="deployment/cartservice"
+    )
+    assert run_recommend(settings, _recommend_deps()) == 1
+    assert "DNS label" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("target_utilization", [0.0, -0.5, 1.5])
 def test_recommend_rejects_an_out_of_range_target_utilization(
     target_utilization: float, capsys: pytest.CaptureFixture[str]

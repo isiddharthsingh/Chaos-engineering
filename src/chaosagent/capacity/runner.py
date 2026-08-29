@@ -40,6 +40,7 @@ from chaosagent.capacity.signals import (
 from chaosagent.capacity.spec import CapacitySpec, WorkloadRef
 from chaosagent.clock import SystemClock
 from chaosagent.config import load_policy_config
+from chaosagent.domain.targets import _SLUG_RE
 from chaosagent.execute import ScaleExecutor, build_scale_api
 from chaosagent.observe import (
     PrometheusClient,
@@ -164,6 +165,14 @@ def run_recommend(settings: CapacitySettings, deps: RecommendDeps | None = None)
         _error(
             f"--workload {settings.workload!r} must be deployment/<name> or "
             "statefulset/<name>"
+        )
+        return 1
+    if not _SLUG_RE.match(settings.namespace):
+        # Interpolated into PromQL and the OpenCost filter below; the spec path
+        # validates this at the model, the CLI path must do it here.
+        _error(
+            f"--namespace {settings.namespace!r} must be a DNS label "
+            "(lowercase alphanumeric and '-')"
         )
         return 1
     opencost: OpenCostClient | None = None

@@ -390,6 +390,14 @@ def test_spec_requires_at_least_one_hypothesis(field: str) -> None:
         _spec(**{field: []})
 
 
+@pytest.mark.parametrize("namespace", ["Boutique", "bou_tique", 'boutique",x="', "-boutique"])
+def test_spec_rejects_a_namespace_that_is_not_a_dns_label(namespace: str) -> None:
+    # The namespace is interpolated into PromQL by the incident probe; validate
+    # it at the boundary instead of escaping later.
+    with pytest.raises(ValueError, match="DNS label"):
+        _spec(namespace=namespace)
+
+
 def test_spec_rejects_duplicate_hypothesis_names() -> None:
     dup = [
         {"name": "slo", "query": _QUERY, "comparator": ">=", "threshold": 1.0},
@@ -403,14 +411,6 @@ def test_spec_rejects_ttl_not_exceeding_baseline() -> None:
     with pytest.raises(ValueError, match="ttl_seconds"):
         _spec(ttl_seconds=10, baseline_seconds=10)
 
-
-def test_incident_freeze_denies_when_an_alert_is_firing() -> None:
-    deps = _deps(ScriptedPrometheus({_QUERY: [2.0]}))
-    deps.incident_active = lambda ns: True
-    run = run_lifecycle(_spec(), deps)
-    assert run.state is ExperimentState.FAILED
-    assert run.preflight is not None
-    assert "incident-freeze" in {v.rule for v in run.preflight.violations}
 
 def test_dry_run_transport_failure_fails_closed_and_releases_the_binding() -> None:
     # A connection error mid-dry-run is not a denial: it must end in a FAILED
@@ -429,6 +429,14 @@ def test_dry_run_transport_failure_fails_closed_and_releases_the_binding() -> No
     assert run.failure_reason is not None and "failing closed" in run.failure_reason
     assert deps.gate.active_binding() is None
 
+
+def test_incident_freeze_denies_when_an_alert_is_firing() -> None:
+    deps = _deps(ScriptedPrometheus({_QUERY: [2.0]}))
+    deps.incident_active = lambda ns: True
+    run = run_lifecycle(_spec(), deps)
+    assert run.state is ExperimentState.FAILED
+    assert run.preflight is not None
+    assert "incident-freeze" in {v.rule for v in run.preflight.violations}
 
 
 def test_teardown_delete_failure_does_not_escape() -> None:

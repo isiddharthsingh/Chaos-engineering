@@ -7,9 +7,10 @@ and the LLM-free path feed the lifecycle the exact same typed object.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from chaosagent.domain.actions import FaultSpec
+from chaosagent.domain.targets import _SLUG_RE
 from chaosagent.load import LoadSpec
 from chaosagent.observe.hypothesis import SteadyStateHypothesis
 
@@ -36,6 +37,18 @@ class ExperimentSpec(BaseModel):
     baseline_seconds: int = Field(default=30, ge=0)
     #: How long to keep sampling after rollback to score recovery.
     recovery_seconds: int = Field(default=60, ge=0)
+
+    @field_validator("namespace")
+    @classmethod
+    def _valid_namespace(cls, value: str) -> str:
+        # Interpolated verbatim into PromQL label matchers (the incident probe,
+        # the capacity signals) and handed to the API server: reject anything
+        # that is not a DNS label at the boundary rather than escaping later.
+        if not _SLUG_RE.match(value):
+            raise ValueError(
+                f"namespace {value!r} must be a DNS label (lowercase alphanumeric and '-')"
+            )
+        return value
 
     @model_validator(mode="after")
     def _validate_shape(self) -> ExperimentSpec:

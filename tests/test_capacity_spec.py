@@ -63,6 +63,14 @@ def test_workload_name_must_be_a_dns_label(name: str) -> None:
         WorkloadRef(kind="deployment", name=name)
 
 
+@pytest.mark.parametrize("namespace", ["Boutique", "bou_tique", 'boutique",x="', "-boutique"])
+def test_namespace_must_be_a_dns_label(namespace: str) -> None:
+    # The namespace is interpolated into PromQL by the incident probe and the
+    # capacity signals; validate it at the boundary instead of escaping later.
+    with pytest.raises(ValidationError):
+        _spec(namespace=namespace)
+
+
 def test_spec_requires_at_least_one_hypothesis() -> None:
     with pytest.raises(ValidationError):
         _spec(hypotheses=[])
