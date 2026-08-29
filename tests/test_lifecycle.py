@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
@@ -409,6 +411,24 @@ def test_incident_freeze_denies_when_an_alert_is_firing() -> None:
     assert run.state is ExperimentState.FAILED
     assert run.preflight is not None
     assert "incident-freeze" in {v.rule for v in run.preflight.violations}
+
+def test_dry_run_transport_failure_fails_closed_and_releases_the_binding() -> None:
+    # A connection error mid-dry-run is not a denial: it must end in a FAILED
+    # report with the write slot released (as the capacity lifecycle does), not
+    # escape as a traceback with the binding still held.
+    class DroppingExecutor(FakeExecutor):
+        def dry_run(self, cr: dict[str, Any], binding: object) -> None:
+            raise RuntimeError("connection reset by peer")
+
+    clock = FakeClock()
+    deps = _deps(
+        ScriptedPrometheus({_QUERY: [2.0]}), clock=clock, executor=DroppingExecutor(clock=clock)
+    )
+    run = run_lifecycle(_spec(), deps)
+    assert run.state is ExperimentState.FAILED
+    assert run.failure_reason is not None and "failing closed" in run.failure_reason
+    assert deps.gate.active_binding() is None
+
 
 
 def test_teardown_delete_failure_does_not_escape() -> None:

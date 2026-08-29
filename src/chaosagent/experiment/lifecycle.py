@@ -262,6 +262,12 @@ def run_lifecycle(
     except ExecutionDenied as exc:
         deps.gate.unbind(binding)
         return _fail(run, clock, f"server-side dry-run denied: {exc}")
+    except Exception as exc:
+        # Fail closed like every sibling step (and the capacity twin): a
+        # connection error mid-dry-run must end in a FAILED report with the
+        # binding released, not a raw traceback with the write slot still held.
+        deps.gate.unbind(binding)
+        return _fail(run, clock, f"server-side dry-run failed: {exc} (failing closed)")
     if dry_run_only:
         deps.gate.unbind(binding)
         _enter(run, ExperimentState.DONE, clock)
