@@ -155,8 +155,10 @@ def run_suite_command(settings: SuiteSettings, deps: RunnerDeps | None = None) -
         print(f"== run {index}/{total}: {report.title} ==")
         print(render_text(report))
     if outcome.stopped_early:
+        # An abort is exit 3 (SLO breached); an operational error is exit 1.
+        why = "aborted" if outcome.runs[-1].aborted else "failed"
         print(
-            f"suite stopped after run {len(outcome.runs)}/{total} aborted "
+            f"suite stopped after run {len(outcome.runs)}/{total} {why} "
             "(pass --continue-on-abort to keep going)"
         )
     print(f"suite      : {suite.title} -> exit {outcome.exit_code}")

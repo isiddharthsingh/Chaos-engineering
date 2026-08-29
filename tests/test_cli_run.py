@@ -110,6 +110,24 @@ def test_preflight_denial_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert "require-chaos-namespace" in capsys.readouterr().out
 
 
+def test_operational_preflight_failure_exits_1_not_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Exit 2 is a terminal "denied" verdict; an unreachable Prometheus during
+    # PREFLIGHT is transient and must map to 1 so automation retries (and a
+    # suite stops) — the same contract capacity_exit_code already keeps.
+    deps, executor = _deps([2.0])
+
+    def prometheus_down(namespace: str) -> bool:
+        raise RuntimeError("prometheus unreachable")
+
+    deps.lifecycle.incident_active = prometheus_down
+    settings = RunSettings(target_id="kind-local", spec_file=_spec_file(tmp_path))
+    assert run_experiment(settings, deps) == 1
+    assert executor.applied == []
+    assert "pre-flight probe failed" in capsys.readouterr().out
+
+
 def test_slo_breach_exits_3(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     deps, executor = _deps([2.0, 2.0, 2.0, 2.0, 0.0])
     settings = RunSettings(target_id="kind-local", spec_file=_spec_file(tmp_path))

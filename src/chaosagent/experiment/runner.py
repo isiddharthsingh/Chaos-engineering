@@ -195,6 +195,14 @@ def exit_code(run: ExperimentRun) -> int:
     if run.state is ExperimentState.DONE:
         return 0
     if run.failed_from in (ExperimentState.PLAN, ExperimentState.PREFLIGHT):
+        # A probe that could not be answered (Prometheus or the API server
+        # unreachable) is a transient error, not a verdict: exit 1 so
+        # automation retries and `suite` stops, as capacity_exit_code does.
+        # These prefixes are produced by chaosagent.experiment.lifecycle.
+        if (run.failure_reason or "").startswith(
+            ("pre-flight probe failed", "server-side dry-run failed")
+        ):
+            return 1
         return 2
     return 1
 
