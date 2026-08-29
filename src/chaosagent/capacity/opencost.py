@@ -49,6 +49,16 @@ class OpenCostClient:
                     "filterControllers": workload.name,
                 },
             )
+                    # OpenCost >= 1.108 only honours the v2 filter language
+                    # (verified live on 1.121: the legacy params are silently
+                    # ignored); the legacy pair stays for older servers. The
+                    # kind clause matters: results are keyed kind:name and
+                    # _entry_for matches on the name, so a same-named
+                    # Deployment and StatefulSet would otherwise collide.
+                    "filter": (
+                        f'namespace:"{namespace}"+controllerKind:"{workload.kind}"'
+                        f'+controllerName:"{workload.name}"'
+                    ),
             payload: Any = response.json()
         except (httpx.HTTPError, ValueError):
             return None

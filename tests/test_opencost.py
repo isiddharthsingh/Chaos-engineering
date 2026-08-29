@@ -44,6 +44,11 @@ def test_workload_monthly_cost_normalizes_the_window_to_a_month() -> None:
     assert seen["params"]["aggregate"] == "controller"
     assert seen["params"]["filterNamespaces"] == "boutique"
     assert seen["params"]["filterControllers"] == "cartservice"
+    # OpenCost 1.108+ ignores the legacy pair; the v2 filter scopes the query.
+    assert (
+        seen["params"]["filter"]
+        == 'namespace:"boutique"+controllerKind:"deployment"+controllerName:"cartservice"'
+    )
     client.close()
 
 
