@@ -16,6 +16,19 @@ class PrometheusError(RuntimeError):
     """Raised when a query cannot be executed or Prometheus reports failure."""
 
 
+#: How long an idle keep-alive connection is kept for reuse. The observe loops
+#: sample every few seconds; httpx's default (5s) expired the pooled connection
+#: on every tick, so each sample opened a fresh TCP connection. Through a
+#: ``kubectl port-forward`` every new connection is a new SPDY stream the API
+#: server must set up, and under load that setup stalls past the request
+#: timeout (seen live: "error creating error stream ... Timeout occurred").
+#: One long-lived connection per run sidesteps that and is cheaper everywhere.
+KEEPALIVE_EXPIRY_SECONDS = 120.0
+
+#: A request written to a keep-alive connection the server had just closed.
+_STALE_CONNECTION_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+
+
 class PrometheusClient:
     """Thin client over ``/api/v1/query`` and ``/api/v1/query_range``."""
 
@@ -27,7 +40,14 @@ class PrometheusClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._http = httpx.Client(
-            base_url=base_url.rstrip("/"), timeout=timeout_seconds, transport=transport
+            base_url=base_url.rstrip("/"),
+            timeout=timeout_seconds,
+            transport=transport,
+            limits=httpx.Limits(
+                max_connections=4,
+                max_keepalive_connections=2,
+                keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS,
+            ),
         )
 
     def instant(self, query: str, *, at: float | None = None) -> list[dict[str, Any]]:
@@ -74,9 +94,20 @@ class PrometheusClient:
     def close(self) -> None:
         self._http.close()
 
+    def _get(self, path: str, params: dict[str, str]) -> httpx.Response:
+        try:
+            return self._http.get(path, params=params)
+        except _STALE_CONNECTION_ERRORS:
+            # With a long keep-alive, a pooled connection can be one the server
+            # closed just before reuse (its FIN still in flight past httpcore's
+            # readable check). httpx never retries that; the dead socket is
+            # already out of the pool, so one retry on a fresh connection is
+            # safe for these idempotent GETs.
+            return self._http.get(path, params=params)
+
     def _call(self, path: str, params: dict[str, str]) -> list[dict[str, Any]]:
         try:
-            response = self._http.get(path, params=params)
+            response = self._get(path, params)
         except httpx.HTTPError as exc:
             raise PrometheusError(f"prometheus request failed: {exc}") from exc
         if response.status_code != 200:

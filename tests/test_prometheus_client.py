@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from chaosagent.observe import PrometheusClient, PrometheusError
+from chaosagent.observe.prometheus import KEEPALIVE_EXPIRY_SECONDS
 
 
 def _success(result: list[dict[str, Any]], result_type: str = "vector") -> httpx.Response:
@@ -139,6 +140,54 @@ def test_malformed_sample_raises() -> None:
         return httpx.Response(
             200, content=json.dumps({"status": "success", "data": {"result": [{"metric": {}}]}})
         )
+
+    with pytest.raises(PrometheusError):
+        _client(handler).scalar("up")
+
+
+def test_pooled_connection_outlives_an_observe_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The observe loops sample every ~5s. If the idle keep-alive expiry were
+    # shorter than that, every tick would open a new connection — and through
+    # a kubectl port-forward each new connection is a stream the (possibly
+    # stressed) API server must set up before the request can even start.
+    # httpx applies Limits only to its own transport (a MockTransport bypasses
+    # the pool), so record the constructor call rather than reaching into
+    # httpx/httpcore internals.
+    assert KEEPALIVE_EXPIRY_SECONDS >= 60
+    seen: dict[str, Any] = {}
+    real_client = httpx.Client
+
+    def recording_client(**kwargs: Any) -> httpx.Client:
+        seen.update(kwargs)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr("chaosagent.observe.prometheus.httpx.Client", recording_client)
+    client = PrometheusClient("http://prom.local:9090")
+    assert seen["limits"].keepalive_expiry == KEEPALIVE_EXPIRY_SECONDS
+    client.close()
+
+
+def test_a_stale_keepalive_connection_is_retried_once() -> None:
+    # A server FIN can race the reuse of a long-lived pooled connection; the
+    # first write then fails with RemoteProtocolError. One retry on a fresh
+    # connection is the right client behaviour for an idempotent GET.
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return _success([{"metric": {}, "value": [1720000000.0, "1"]}])
+
+    assert _client(handler).scalar("up") == 1.0
+    assert calls["n"] == 2
+
+
+def test_a_connection_that_keeps_dropping_still_fails() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
 
     with pytest.raises(PrometheusError):
         _client(handler).scalar("up")
