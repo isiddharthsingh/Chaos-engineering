@@ -38,7 +38,7 @@ from chaosagent.experiment.lifecycle import (
     run_lifecycle,
 )
 from chaosagent.experiment.spec import ExperimentSpec
-from chaosagent.observe import PrometheusClient
+from chaosagent.observe import PrometheusClient, make_incident_probe
 from chaosagent.policy import PolicyEngine
 from chaosagent.registry import TargetNotFoundError, TargetRegistry
 
@@ -174,15 +174,6 @@ def build_live_deps(settings: RunSettings, registry: TargetRegistry) -> Lifecycl
             namespace, name, kubeconfig=settings.kubeconfig, context=settings.context
         )
 
-    def _incident_active(namespace: str) -> bool:
-        # Feeds the engine's incident-freeze rule: refuse to inject while an
-        # alert is firing for the namespace. Watchdog is the always-on
-        # heartbeat alert, so it is excluded.
-        firing = metrics.instant(
-            f'ALERTS{{namespace="{namespace}",alertstate="firing",alertname!="Watchdog"}}'
-        )
-        return len(firing) > 0
-
     return LifecycleDeps(
         registry=registry,
         engine=PolicyEngine(config=load_policy_config(settings.policy)),
@@ -192,7 +183,7 @@ def build_live_deps(settings: RunSettings, registry: TargetRegistry) -> Lifecycl
         clock=clock,
         namespace_chaos_enabled=_chaos_enabled,
         concurrent_experiments=executor.count_running,
-        incident_active=_incident_active,
+        incident_active=make_incident_probe(metrics),
         configmap_exists=_configmap_exists,
     )
 

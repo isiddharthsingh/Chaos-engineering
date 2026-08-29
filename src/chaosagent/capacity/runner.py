@@ -41,7 +41,12 @@ from chaosagent.capacity.spec import CapacitySpec, WorkloadRef
 from chaosagent.clock import SystemClock
 from chaosagent.config import load_policy_config
 from chaosagent.execute import ScaleExecutor, build_scale_api
-from chaosagent.observe import PrometheusClient, PrometheusError, ScalarSource
+from chaosagent.observe import (
+    PrometheusClient,
+    PrometheusError,
+    ScalarSource,
+    make_incident_probe,
+)
 from chaosagent.policy import PolicyEngine
 from chaosagent.registry import TargetNotFoundError, TargetRegistry
 
@@ -254,15 +259,6 @@ def build_capacity_deps(
     )
     metrics = PrometheusClient(_prometheus_url(settings))
 
-    def _incident_active(namespace: str) -> bool:
-        # Feeds the engine's incident-freeze rule: refuse to scale while an
-        # alert is firing for the namespace. Watchdog is the always-on
-        # heartbeat alert, so it is excluded.
-        firing = metrics.instant(
-            f'ALERTS{{namespace="{namespace}",alertstate="firing",alertname!="Watchdog"}}'
-        )
-        return len(firing) > 0
-
     return CapacityDeps(
         registry=registry,
         engine=PolicyEngine(config=policy_config),
@@ -270,7 +266,7 @@ def build_capacity_deps(
         executor=executor,
         metrics=metrics,
         clock=clock,
-        incident_active=_incident_active,
+        incident_active=make_incident_probe(metrics),
     )
 
 

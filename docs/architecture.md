@@ -81,7 +81,7 @@ registry, so a caller cannot spoof `environment: dev` for a prod target. Rules
 | `fault-blast-radius` | A fault targets at most `max_fault_ratio` of matched pods. |
 | `require-ttl` | Chaos/load actions declare a bounded TTL under the ceiling. |
 | `single-experiment` | One chaos experiment at a time per target. |
-| `incident-freeze` | No state-changing action (chaos or capacity) while an alert/incident is firing. |
+| `incident-freeze` | No state-changing action (chaos or capacity) while an alert/incident is firing. The live probe (`observe/incident.py`, shared by both runners) counts alerts firing for the namespace, excluding the kube-prometheus meta-alerts `Watchdog` and `InfoInhibitor` and `severity=info`; an alert with no severity label still freezes (fail closed). |
 | `revert-admissible` | A capacity change whose *inverse* would breach `replica-cap` is refused (downscale floor `desired >= current / (1 + cap)`) — direct scales and each HPA bound alike — so the auto-revert is admissible by construction. |
 
 Every structural rule except `single-experiment` and `revert-admissible` has a

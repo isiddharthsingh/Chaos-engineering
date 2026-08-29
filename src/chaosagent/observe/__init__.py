@@ -12,6 +12,7 @@ from chaosagent.observe.hypothesis import (
     ScalarSource,
     SteadyStateHypothesis,
 )
+from chaosagent.observe.incident import firing_alerts_query, make_incident_probe
 from chaosagent.observe.loop import ObserveOutcome, observe_until, sample_window
 from chaosagent.observe.prometheus import PrometheusClient, PrometheusError
 
@@ -24,6 +25,8 @@ __all__ = [
     "PrometheusError",
     "ScalarSource",
     "SteadyStateHypothesis",
+    "firing_alerts_query",
+    "make_incident_probe",
     "observe_until",
     "sample_window",
 ]
