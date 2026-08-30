@@ -118,7 +118,13 @@ if [[ "${WITH_RIG}" == "1" ]]; then
     --set opencost.prometheus.internal.serviceName=kps-kube-prometheus-stack-prometheus \
     --set opencost.prometheus.internal.namespaceName=monitoring \
     --set opencost.prometheus.internal.port=9090 \
+    --set opencost.metrics.serviceMonitor.enabled=true \
+    --set opencost.metrics.serviceMonitor.additionalLabels.release=kps \
     --wait --timeout 5m
+  # The ServiceMonitor matters: OpenCost attributes pods to Deployments through
+  # its OWN emitted metrics (deployment_match_labels), so unless Prometheus
+  # scrapes OpenCost every Deployment lands in __unallocated__ and the cost
+  # signal is empty. Verified live 2026-09-02.
 
   echo ">> deploying Online Boutique into 'boutique'"
   kubectl apply -n boutique -f \
