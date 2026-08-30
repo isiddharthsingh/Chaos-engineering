@@ -1,4 +1,4 @@
-# Roadmap — Phases 1–3
+# Roadmap — Phases 1–3 (all complete) and what is next
 
 The build plan for Phases 1–3, mapped to the existing code so a fresh session
 can start immediately. Phase 0 (foundations + guardrail spine) is complete; see
@@ -117,8 +117,7 @@ applies it through the same guardrail spine, verifies the steady state, and
 **auto-reverts deterministically** on breach — the capacity analogue of
 auto-abort. Cost (OpenCost) is a signal, never an authority.
 
-**Status: code complete (all components); the live kind-rig verification pass
-remains.**
+**Status: ✅ complete — live-verified on the kind rig (2026-09-02).**
 
 > **Build-ready spec:** [`phase-3-plan.md`](phase-3-plan.md) has the numbered
 > TDD steps, exact files/signatures, the revert-admissibility design, and the
@@ -136,21 +135,49 @@ remains.**
 | 6 | **CLI** — `chaosagent recommend` (read-only) and `chaosagent scale --spec` (exit 0 kept / 2 denied / 3 auto-reverted / 1 error) | `src/chaosagent/capacity/runner.py`, `cli.py` | ✅ mirrors the `run` runner + settings pattern; `recommend` deps carry no gate and no executor |
 | 7 | **HPA bounds cap (gate before grant)** — Kyverno `cap-hpa-bounds` ships **before** the experimenter gets the HPA write grant, with a manifests pairing test | `config/policies/kyverno/`, `config/rbac/` | ✅ pairing + anti-drift tests in `test_manifests.py`; engine `replica-cap` judges both HPA bounds; `compose_hpa_patch` is a pure builder |
 
-### Verify
-`chaosagent recommend` prints a bounded, reproducible recommendation writing
-nothing; `chaosagent scale` applies within the cap and keeps a verified change;
-an engineered post-change breach reverts on the same tick (exit 3); a
-revert-inadmissible downscale (4→2) is denied at PREFLIGHT; an over-cap `/scale`
-patch is denied at admission by `replica-cap`. ◻ Remaining: this pass on the
-live kind rig (`scripts/kind-up.sh --with-rig && scripts/verify-guardrails.sh`).
+### Verify (on the rig) — ✅ done 2026-09-02
+1. ✅ `chaosagent recommend` printed a bounded, reproducible recommendation
+   (1→3 proportional, clamped to 1 by `replica-cap`) and wrote nothing (the
+   Deployment's resourceVersion was unchanged).
+2. ✅ `chaosagent scale` 2→3 (+50%) was kept: steady state held 7/7 baseline
+   and 25/25 settle samples, exit 0, and `kubectl get deploy -w` saw exactly
+   one spec transition.
+3. ✅ An engineered breach (hypothesis `spec_replicas <= 3`, desired 4)
+   reverted 3→4→3 on the first breaching settle sample, 0.4 s from detection
+   to revert, exit 3.
+4. ✅ A 4→2 spec was denied at PREFLIGHT by `revert-admissible` (exit 2, also
+   with `--dry-run`); `scripts/verify-guardrails.sh` denies a 6→12 `/scale`
+   patch as the experimenter by `replica-cap` and admits a +50% HPA maxReplicas
+   change while denying +67% (31 live checks green).
+5. ✅ With a synthetic critical alert firing for the namespace, `scale` exited 2
+   at PREFLIGHT by `incident-freeze` before any write.
 
-### Definition of done
+The pass surfaced three latent defects, all fixed with tests: `cap-hpa-bounds`
+failed inside Kyverno's `subtract` on every HPA update (operands now coerced
+via `to_number(to_string(...))`), the incident probe counted kube-prometheus's
+`InfoInhibitor` meta-alert as an incident (meta-alerts and `severity=info` are
+now excluded; unlabelled severities still freeze), and the Prometheus client's
+5 s keep-alive expiry reopened a connection on every observe tick (now 120 s).
+Rig fixes: the OpenCost ServiceMonitor is enabled so Deployments are
+attributed a cost, and cartservice is patched for kind at bring-up.
+
+### Definition of done — met
 The agent right-sizes a live workload end to end — observe → recommend → bounded
 apply → verify → keep (or deterministic revert) — on the kind rig, with the
 guardrail spine unchanged and every autonomous change provably revertible under
 the same caps that admitted it.
 
 ---
+
+## Next
+
+Phases 0–3 are complete. Two items remain open, in this order:
+
+1. **Phase 2 cloud parity** — the same agents against a real EKS staging
+   cluster (`examples/target-eks-staging.json`, IRSA on the experimenter SA).
+   Blocked on a live cluster: the only EKS context on hand no longer resolves.
+2. **Phase 4** (below) — needs its own build-ready plan (`phase-4-plan.md`)
+   before a session starts on it.
 
 ## Later (context only)
 

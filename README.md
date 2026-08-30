@@ -67,6 +67,7 @@ uv run chaosagent check examples/action-allowed-poddelete.json      # -> allowed
 
 # Run one autonomous experiment end to end on the local rig:
 scripts/kind-up.sh --with-rig      # Kyverno + Chaos Mesh + Prometheus + Boutique
+# The full rig needs ~4 GiB free in the Docker VM; on Docker Desktop give it 12+ GiB.
 kubectl -n monitoring port-forward svc/kps-kube-prometheus-stack-prometheus 9090:9090 &
 uv run chaosagent run --target kind-local \
     --spec examples/experiment-cartservice.json --dry-run   # pre-flight only
@@ -123,8 +124,8 @@ defensible, against the **shipped** policy config:
   suite` runs GameDays sequentially (stops on abort or error by default); k6 and Litmus
   `ChaosEngine` each have their own `chaos-enabled` admission gate. Remaining:
   the cloud-parity run on EKS (`examples/target-eks-staging.json`, IRSA).
-- **Phase 3 — Autonomous capacity planning — code complete; rig verification
-  pending.** The second action family through the same spine: `chaosagent
+- **Phase 3 — Autonomous capacity planning — ✅ complete (live-verified on kind,
+  2026-09-02).** The second action family through the same spine: `chaosagent
   recommend` (read-only, deterministic proportional sizing clamped to the caps,
   OpenCost cost delta and VPA targets as advisory signals) and `chaosagent
   scale` (PREFLIGHT engine + `/scale` server-side dry-run → baseline → apply →
@@ -132,9 +133,21 @@ defensible, against the **shipped** policy config:
   tick**). A new engine rule (`revert-admissible`) refuses any change whose
   inverse would breach the replica cap, so every autonomous change is
   revertible by construction; the HPA bounds admission cap ships before the
-  experimenter's HPA grant (gate before grant, pairing-tested). Remaining: the
-  live kind-rig verification pass.
-- Phase 4: multi-cloud + VMs + Temporal durability + prod escalation +
+  experimenter's HPA grant (gate before grant, pairing-tested). On the rig:
+  `recommend` wrote nothing; `scale` 2→3 was kept with the steady state held
+  through baseline and settle and exactly one deployment transition; an
+  engineered post-change breach reverted 0.4 s after detection (exit 3); a 4→2
+  downscale was denied at PREFLIGHT by `revert-admissible` (exit 2); a
+  synthetic firing alert froze the run before any write (exit 2); the HPA
+  bound cap admits a +50% maxReplicas change and denies +67%. The pass
+  caught and fixed three latent defects: the `cap-hpa-bounds` Kyverno
+  arithmetic failed on every HPA update (operands now coerced to numbers), the
+  incident-freeze probe counted kube-prometheus's `InfoInhibitor` meta-alert
+  as an incident (now excluded, with `severity=info`), and the Prometheus
+  client reconnected on every observe tick (keep-alive now outlives the
+  interval).
+- **Next:** Phase 2's cloud-parity run on EKS (needs a live staging cluster),
+  then Phase 4: multi-cloud + VMs + Temporal durability + prod escalation +
   VPA/KEDA/Karpenter writes.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design and
