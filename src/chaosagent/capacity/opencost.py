@@ -18,8 +18,12 @@ from chaosagent.capacity.spec import WorkloadRef
 #: 30.42 days — the normalization convention kubectl-cost uses.
 MINUTES_PER_MONTH = 43800.0
 
-#: Allocation window queried; the observed cost rate is normalized to a month.
-_WINDOW = "7d"
+#: Allocation window queried; the observed cost rate is normalized to a month,
+#: so the window only sets how much history smooths the rate. One day: live on
+#: the kind rig a 7d window made OpenCost run range queries the (small)
+#: Prometheus could not answer inside OpenCost's own 30 s limit (HTTP 500 /
+#: timeout -> no cost line), while 1d answered in well under a second.
+_WINDOW = "1d"
 
 
 class OpenCostClient:
@@ -45,10 +49,6 @@ class OpenCostClient:
                 params={
                     "window": _WINDOW,
                     "aggregate": "controller",
-                    "filterNamespaces": namespace,
-                    "filterControllers": workload.name,
-                },
-            )
                     # OpenCost >= 1.108 only honours the v2 filter language
                     # (verified live on 1.121: the legacy params are silently
                     # ignored); the legacy pair stays for older servers. The
@@ -59,6 +59,10 @@ class OpenCostClient:
                         f'namespace:"{namespace}"+controllerKind:"{workload.kind}"'
                         f'+controllerName:"{workload.name}"'
                     ),
+                    "filterNamespaces": namespace,
+                    "filterControllers": workload.name,
+                },
+            )
             payload: Any = response.json()
         except (httpx.HTTPError, ValueError):
             return None
