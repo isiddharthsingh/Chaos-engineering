@@ -17,16 +17,21 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WITH_RIG=0
 [[ "${1:-}" == "--with-rig" ]] && WITH_RIG=1
 
-# Kyverno refreshes API discovery on a delay after a CRD lands; a policy naming
-# the new kind is rejected until then. Retry instead of failing the bring-up.
-apply_policy_with_retry() { # file
+# Kyverno refreshes API discovery on a delay after a CRD lands (a policy naming
+# the new kind is rejected until then), and while its pod restarts every write
+# its webhook gates fails with "failed calling webhook". Retry instead of
+# failing the bring-up.
+kubectl_with_retry() { # kubectl args...
   for _ in 1 2 3 4 5 6; do
-    if kubectl apply -f "$1"; then return 0; fi
-    echo "   (kyverno discovery not ready yet; retrying in 10s)"
+    if kubectl "$@"; then return 0; fi
+    echo "   (kyverno not ready yet — discovery or webhook; retrying in 10s)"
     sleep 10
   done
-  echo "failed to apply $1 after retries"
+  echo "failed after retries: kubectl $*"
   return 1
+}
+apply_policy_with_retry() { # file
+  kubectl_with_retry apply -f "$1"
 }
 
 echo ">> creating kind cluster '${CLUSTER}'"
@@ -64,10 +69,10 @@ kubectl apply -f "${ROOT}/config/rbac/01-observer-clusterrole.yaml"
 kubectl apply -f "${ROOT}/config/rbac/02-experimenter-role.yaml"
 # Built-in-kind policies apply now; chaos-CR policies need Chaos Mesh CRDs first
 # (applied in the --with-rig branch below).
-kubectl apply -f "${ROOT}/config/policies/kyverno/cap-replica-change.yaml"
+apply_policy_with_retry "${ROOT}/config/policies/kyverno/cap-replica-change.yaml"
 # The HPA bounds cap ships BEFORE the experimenter's autoscaling grant above is
 # usable in anger (gate before grant; test_manifests.py enforces the pairing).
-kubectl apply -f "${ROOT}/config/policies/kyverno/cap-hpa-bounds.yaml"
+apply_policy_with_retry "${ROOT}/config/policies/kyverno/cap-hpa-bounds.yaml"
 
 if [[ "${WITH_RIG}" == "1" ]]; then
   echo ">> installing kube-prometheus-stack"
@@ -87,7 +92,11 @@ if [[ "${WITH_RIG}" == "1" ]]; then
     --wait --timeout 10m
 
   echo ">> applying chaos-CR Kyverno policies (Chaos Mesh + Litmus CRDs now exist)"
-  kubectl apply -f "${ROOT}/config/policies/kyverno/chaos/"
+  # One file at a time through the retry helper: a Kyverno webhook restart
+  # mid-apply (e.g. under memory pressure) must not abort the whole bring-up.
+  for policy in "${ROOT}"/config/policies/kyverno/chaos/*.yaml; do
+    apply_policy_with_retry "${policy}"
+  done
 
   echo ">> installing k6-operator (load during faults)"
   helm repo add grafana https://grafana.github.io/helm-charts >/dev/null 2>&1 || true
