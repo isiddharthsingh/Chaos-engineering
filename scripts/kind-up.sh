@@ -9,6 +9,9 @@
 # k6-operator, OpenCost (the Phase 3 cost signal), and the Online Boutique demo
 # app for the chaos + capacity loops.
 #
+# The full rig needs roughly 4 GiB of free memory in the Docker VM; when the
+# VM is over-committed the node SystemOOM-kills Prometheus and Kyverno.
+#
 # Usage: scripts/kind-up.sh [--with-rig]
 set -euo pipefail
 
@@ -120,6 +123,19 @@ if [[ "${WITH_RIG}" == "1" ]]; then
   echo ">> deploying Online Boutique into 'boutique'"
   kubectl apply -n boutique -f \
     https://raw.githubusercontent.com/GoogleCloudPlatform/microservices-demo/main/release/kubernetes-manifests.yaml
+
+  # Stock cartservice OOMKills at its 128Mi limit and trips its 1s gRPC probe
+  # timeout on kind. The resulting KubePodCrashLooping alert keeps the
+  # incident-freeze probe (which queries ALERTS by namespace) refusing every
+  # run in boutique. Fix the demo app, never the guardrail. Replicas are
+  # untouched, so cap-replica-change admits the patch — through the Kyverno
+  # webhook, hence the retry.
+  echo ">> patching cartservice so it runs cleanly on kind (memory + probe timeouts)"
+  kubectl_with_retry -n boutique patch deploy/cartservice --type=strategic -p '{
+    "spec":{"template":{"spec":{"containers":[{"name":"server",
+      "resources":{"limits":{"memory":"256Mi"}},
+      "readinessProbe":{"timeoutSeconds":5},
+      "livenessProbe":{"timeoutSeconds":5}}]}}}}'
 fi
 
 echo ">> rig is up. verify with: scripts/verify-guardrails.sh"
