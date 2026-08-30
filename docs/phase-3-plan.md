@@ -275,29 +275,70 @@ under 500 lines.
 
 ---
 
-## Verification (rig)
+## Verification (rig) — ✅ passed 2026-09-02
 
 ```bash
-scripts/kind-up.sh --with-rig          # now also: OpenCost
+scripts/kind-up.sh --with-rig          # now also: OpenCost (+ its ServiceMonitor)
 scripts/verify-guardrails.sh           # spine green incl. /scale + HPA cases
 uv run pytest && uv run ruff check && uv run mypy   # with AND without the agent extra
 ```
-1. `chaosagent recommend --target kind-local --namespace boutique --workload
-   deployment/cartservice` prints a bounded recommendation with rationale (and
-   a cost line once OpenCost is up) and writes nothing.
-2. `chaosagent scale --target kind-local --spec examples/capacity-cartservice.json`
-   scales within the cap, holds the steady state through `settle_seconds`, and
-   keeps the change (exit 0); `kubectl -n boutique get deploy -w` shows exactly
-   one transition.
-3. **Auto-revert:** a spec whose hypothesis is engineered to breach post-change
-   reverts to the previous count on the breaching tick (exit 3).
-4. **Negative:** a 4→2 spec is denied at PREFLIGHT by `revert-admissible`; a
-   6→12 `/scale` patch as the experimenter is denied by `replica-cap` at
-   admission; an HPA patch without the gate cannot exist (pairing test).
-5. Incident freeze: with a synthetic firing alert, `scale` exits 2 before any
-   write.
+1. ✅ `chaosagent recommend --target kind-local --namespace boutique --workload
+   deployment/cartservice` printed a bounded recommendation with rationale
+   (1→3 proportional, clamped to 1 by `replica-cap`) and wrote nothing — the
+   Deployment's resourceVersion was identical before and after.
+2. ✅ `chaosagent scale --target kind-local --spec examples/capacity-cartservice.json`
+   (2→3, +50%) held the steady state 7/7 baseline and 25/25 settle samples,
+   kept the change (exit 0, 156 s), and `kubectl -n boutique get deploy -w`
+   showed exactly one spec transition.
+3. ✅ **Auto-revert:** a spec with hypothesis `max(kube_deployment_spec_replicas)
+   <= 3` and `desired_replicas: 4` went 3→4→3: the first breaching settle
+   sample (value 4) triggered the revert 0.4 s after detection (exit 3).
+4. ✅ **Negative:** the 4→2 spec was denied at PREFLIGHT by `revert-admissible`
+   (exit 2, also with `--dry-run`, generation unchanged); `verify-guardrails.sh`
+   denies 6→12 on `/scale` as the experimenter by `replica-cap` and admits
+   +50% / denies +67% HPA bound changes (31 live checks green); the HPA
+   grant/gate pairing is enforced by `test_manifests.py`.
+5. ✅ **Incident freeze:** with a synthetic `severity: critical` PrometheusRule
+   labelled `namespace: boutique` firing, `scale` exited 2 at PREFLIGHT by
+   `incident-freeze` before any write (generation unchanged).
 
-## Suggested build order
+### What the live pass caught (fixed, with tests)
+- **`cap-hpa-bounds` denied every HPA update.** Live on Kyverno v1.13.4, after
+  each evaluated validate rule Kyverno re-adds `request.object` with whole
+  numbers as int64, and its `subtract`/`divide` accept only floats — so the
+  policy's second rule failed ("invalid operand") on every update, in-cap
+  changes included (`cap-replica-change` survived only because its arithmetic
+  rule runs first). Every arithmetic operand in both cap policies is now
+  wrapped in `to_number(to_string())`, and `test_manifests.py` pins the
+  coercion. The unit tests could not see the failure itself — only admission on
+  a real API server did.
+- **The incident probe froze on a meta-alert.** kube-prometheus's
+  `InfoInhibitor` fires for a namespace whenever an info alert is merely
+  *pending* there (cartservice's chronic `CPUThrottlingHigh`), and carried a
+  `namespace` label. The probe now lives in `observe/incident.py`, shared by
+  both runners, and excludes `Watchdog`, `InfoInhibitor`, and `severity=info`;
+  an alert with no severity label still freezes (fail closed).
+- **The Prometheus client reconnected every tick.** httpx's default 5 s
+  keep-alive expiry equals the observe interval, so each sample opened a new
+  connection; through `kubectl port-forward` each one is a new SPDY stream
+  the API server must set up, and under load that stalled past the 10 s
+  timeout ("error creating error stream ... Timeout occurred"). Keep-alive is
+  now 120 s — one connection per run.
+- **OpenCost attributed nothing to Deployments** until Prometheus scraped
+  OpenCost's own `deployment_match_labels`: the rig now enables the OpenCost
+  ServiceMonitor. OpenCost 1.121 also ignores the legacy `filterNamespaces` /
+  `filterControllers` params; the client now sends the v2 `filter` too.
+
+### Rig notes
+The pass ran on a slimmed rig — no Chaos Mesh, Grafana, Alertmanager, or k6;
+only cartservice + redis-cart from Online Boutique — because the host's 10 GiB
+Docker VM was shared with another stack and the full `--with-rig` bring-up was
+SystemOOM-killed (Prometheus, Kyverno). Nothing on the Phase 3 path was
+removed. `kind-up.sh` now patches cartservice (256Mi, 5 s probe timeouts) and
+applies the chaos-CR policies through the retry helper so a Kyverno webhook
+restart mid-apply cannot abort the bring-up.
+
+## Suggested build order (historical)
 Steps **1–2** (spec + engine rule) are pure and gate the rest. Then **3–4**
 (executor + lifecycle) over fakes, then **5 recommender**, **7 report**,
 **8 CLI** — that is the LLM-free MVP loop. Then **6 OpenCost** and **9 HPA**
