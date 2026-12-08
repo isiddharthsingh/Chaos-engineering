@@ -7,6 +7,8 @@ deterministic stop on the breaching tick.
 """
 
 from chaosagent.loadtest.lifecycle import run_loadtest_lifecycle
+from chaosagent.loadtest.render import render_loadtest_text
+from chaosagent.loadtest.report import LoadTestReport, StepResult, build_loadtest_report
 from chaosagent.loadtest.run import (
     LoadSample,
     LoadTestDeps,
@@ -43,16 +45,20 @@ __all__ = [
     "LoadSlo",
     "LoadStep",
     "LoadTestDeps",
+    "LoadTestReport",
     "LoadTestRun",
     "LoadTestSpec",
     "LoadTestState",
     "ScaleEvent",
     "Staircase",
+    "StepResult",
     "StopReason",
     "UserJourney",
+    "build_loadtest_report",
     "compose_loadtest_run",
     "compose_scenario",
     "compose_scenario_configmap",
+    "render_loadtest_text",
     "render_scenario_configmap",
     "run_loadtest_lifecycle",
     "scenario_script",
