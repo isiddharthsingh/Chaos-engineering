@@ -6,6 +6,15 @@ engine -> permission gate -> server-side dry-run -> executor, with a
 deterministic stop on the breaching tick.
 """
 
+from chaosagent.loadtest.scenario import (
+    SCENARIO_CONFIGMAP,
+    SCENARIO_FILE,
+    compose_loadtest_run,
+    compose_scenario,
+    compose_scenario_configmap,
+    render_scenario_configmap,
+    scenario_script,
+)
 from chaosagent.loadtest.spec import (
     HttpRequest,
     LoadProfile,
@@ -17,6 +26,8 @@ from chaosagent.loadtest.spec import (
 )
 
 __all__ = [
+    "SCENARIO_CONFIGMAP",
+    "SCENARIO_FILE",
     "HttpRequest",
     "LoadProfile",
     "LoadSlo",
@@ -24,4 +35,9 @@ __all__ = [
     "LoadTestSpec",
     "Staircase",
     "UserJourney",
+    "compose_loadtest_run",
+    "compose_scenario",
+    "compose_scenario_configmap",
+    "render_scenario_configmap",
+    "scenario_script",
 ]
