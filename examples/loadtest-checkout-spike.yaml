@@ -1,0 +1,42 @@
+# A spike, not a staircase: jump to 60 shoppers adding to their cart, hold,
+# then drop back and watch whether the workload recovers and scales down.
+# Explicit `steps` may go down as well as up.
+title: does the frontend survive a sudden burst of cart activity
+target_id: kind-local
+namespace: boutique
+workload:
+  kind: deployment
+  name: frontend
+journey:
+  requests:
+    - name: browse
+      url: http://frontend/product/OLJCESPC7Z
+      think_seconds: 1
+    - name: add-to-cart
+      method: POST
+      url: http://frontend/cart
+      headers:
+        Content-Type: application/x-www-form-urlencoded
+      body: product_id=OLJCESPC7Z&quantity=1
+      # The frontend answers a successful add with a redirect to the cart.
+      expected_statuses: [200, 302]
+  think_time_seconds: 2
+profile:
+  steps:
+    - {users: 5, hold_seconds: 30, ramp_seconds: 10}
+    - {users: 60, hold_seconds: 90, ramp_seconds: 5}
+    - {users: 5, hold_seconds: 60, ramp_seconds: 5}
+slo:
+  p95_ms: 2000
+  max_error_rate: 0.02
+# Also stop if the workload itself stops being available.
+hypotheses:
+  - name: frontend-available
+    query: >-
+      kube_deployment_status_replicas_available{namespace="boutique",deployment="frontend"}
+    comparator: ">="
+    threshold: 1
+    consecutive_breaches: 2
+ttl_seconds: 900
+baseline_seconds: 15
+recovery_seconds: 60

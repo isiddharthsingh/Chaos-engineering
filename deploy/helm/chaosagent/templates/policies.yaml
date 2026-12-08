@@ -1,0 +1,8 @@
+# The admission gates that every write grant in this chart ships with. They are
+# byte-identical copies of config/policies/kyverno/** (tests/test_helm_chart.py),
+# included verbatim with Files.Get: Kyverno's own brace expressions must reach
+# the cluster untouched, so they are never run through Helm's template engine.
+{{- range $path, $_ := .Files.Glob "files/policies/*.yaml" }}
+---
+{{ $.Files.Get $path }}
+{{- end }}

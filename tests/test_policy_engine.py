@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from chaosagent.domain.actions import FaultSpec, ProposedAction, ReplicaChange
+from chaosagent.domain.actions import FaultSpec, LoadShape, ProposedAction, ReplicaChange
 from chaosagent.domain.enums import ActionType, EnvironmentTier, FaultType, TargetKind
 from chaosagent.domain.policy import PolicyConfig
 from chaosagent.policy import PolicyEngine
@@ -228,3 +228,83 @@ def test_non_k8s_target_is_exempt_from_namespace_scope() -> None:
         replica_change=ReplicaChange(current=4, desired=5),
     )
     assert PolicyEngine().evaluate(action).allowed is True
+
+
+def _load(**overrides: object) -> ProposedAction:
+    base: dict[str, object] = dict(
+        action_type=ActionType.APPLY_LOAD,
+        target_id="cluster-a",
+        environment=EnvironmentTier.DEV,
+        namespace="payments",
+        namespace_chaos_enabled=True,
+        load=LoadShape(peak_users=200, duration_seconds=600, parallelism=2),
+        ttl_seconds=900,
+        concurrent_experiments=0,
+        incident_active=False,
+    )
+    base.update(overrides)
+    return ProposedAction(**base)  # type: ignore[arg-type]
+
+
+def test_a_load_test_within_the_caps_is_allowed() -> None:
+    assert PolicyEngine().evaluate(_load()).allowed is True
+
+
+def test_load_cap_denies_too_many_users() -> None:
+    action = _load(load=LoadShape(peak_users=2001, duration_seconds=600))
+    decision = PolicyEngine().evaluate(action)
+    assert {v.rule for v in decision.violations} == {"load-cap"}
+    assert "2001 users, over the cap of 2000" in decision.reason()
+
+
+def test_load_cap_denies_too_long_a_test() -> None:
+    action = _load(load=LoadShape(peak_users=10, duration_seconds=1801), ttl_seconds=2000)
+    assert _rules(action) == {"load-cap"}
+
+
+def test_load_cap_denies_too_many_generator_pods() -> None:
+    action = _load(load=LoadShape(peak_users=10, duration_seconds=60, parallelism=11))
+    assert _rules(action) == {"load-cap"}
+
+
+def test_load_cap_allows_exactly_the_caps() -> None:
+    config = PolicyConfig()
+    shape = LoadShape(
+        peak_users=config.max_load_users,
+        duration_seconds=config.max_load_duration_seconds,
+        parallelism=config.max_load_parallelism,
+    )
+    assert PolicyEngine().evaluate(_load(load=shape, ttl_seconds=3600)).allowed is True
+
+
+def test_load_cap_reports_every_exceeded_dimension() -> None:
+    action = _load(load=LoadShape(peak_users=5000, duration_seconds=4000, parallelism=50))
+    violations = [v for v in PolicyEngine().evaluate(action).violations if v.rule == "load-cap"]
+    assert len(violations) == 3
+
+
+def test_load_cap_follows_the_configured_caps() -> None:
+    config = PolicyConfig(max_load_users=50)
+    assert _rules(_load(), config) == {"load-cap"}
+
+
+def test_a_load_action_without_a_declared_shape_is_refused() -> None:
+    # Fail closed: load that cannot be judged is not waved through.
+    decision = PolicyEngine().evaluate(_load(load=None))
+    assert {v.rule for v in decision.violations} == {"load-cap"}
+    assert "must declare its load shape" in decision.reason()
+
+
+def test_load_cap_ignores_other_action_types() -> None:
+    assert "load-cap" not in _rules(_inject())
+
+
+def test_load_tests_are_frozen_on_prod_like_every_state_change() -> None:
+    assert "env-scope" in _rules(_load(environment=EnvironmentTier.PROD))
+
+
+def test_load_tests_obey_the_namespace_ttl_concurrency_and_incident_rules() -> None:
+    assert "require-chaos-namespace" in _rules(_load(namespace_chaos_enabled=False))
+    assert "require-ttl" in _rules(_load(ttl_seconds=None))
+    assert "single-experiment" in _rules(_load(concurrent_experiments=1))
+    assert "incident-freeze" in _rules(_load(incident_active=True))

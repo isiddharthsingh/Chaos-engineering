@@ -21,6 +21,7 @@ from typing import Protocol
 
 from pydantic import ValidationError
 
+from chaosagent.agents.intent import CapacityPlanner, PlanFailure, plan_capacity, plan_for_target
 from chaosagent.agents.permission import PermissionGate, RunMode
 from chaosagent.capacity.lifecycle import (
     CapacityDeps,
@@ -38,7 +39,7 @@ from chaosagent.capacity.signals import (
     read_live_vpa_recommendations,
 )
 from chaosagent.capacity.spec import CapacitySpec, WorkloadRef
-from chaosagent.clock import SystemClock
+from chaosagent.clock import Clock, SystemClock
 from chaosagent.config import load_policy_config
 from chaosagent.domain.targets import _SLUG_RE
 from chaosagent.execute import ScaleExecutor, build_scale_api
@@ -48,6 +49,7 @@ from chaosagent.observe import (
     ScalarSource,
     make_incident_probe,
 )
+from chaosagent.output import write_report
 from chaosagent.policy import PolicyEngine
 from chaosagent.registry import TargetNotFoundError, TargetRegistry
 
@@ -68,8 +70,11 @@ class CapacitySettings:
     store: Path | None = None
     #: scale path
     spec_file: Path | None = None
+    #: Plain-English request for the LLM planner, instead of a spec file.
+    intent: str | None = None
+    model: str | None = None
     dry_run: bool = False
-    #: recommend path
+    #: recommend path; on the scale path, the namespace --intent is confined to
     namespace: str | None = None
     workload: str | None = None
     target_utilization: float = 0.6
@@ -99,6 +104,7 @@ class ScaleDeps:
     """Injected dependency set — tests supply fakes, production builds live ones."""
 
     lifecycle: CapacityDeps
+    planner: CapacityPlanner | None = None
 
 
 def _error(message: str) -> None:
@@ -243,14 +249,15 @@ def run_recommend(settings: CapacitySettings, deps: RecommendDeps | None = None)
         if opencost is not None:
             opencost.close()
     print(_render_recommendation(recommendation))
-    if settings.output is not None:
-        settings.output.write_text(recommendation.model_dump_json(indent=2))
-        print(f"recommendation written to {settings.output}")
+    if settings.output is not None and not write_report(
+        settings.output, recommendation.model_dump_json(indent=2), what="recommendation"
+    ):
+        return 1
     return 0
 
 
 def build_capacity_deps(
-    settings: CapacitySettings, registry: TargetRegistry
+    settings: CapacitySettings, registry: TargetRegistry, *, clock: Clock | None = None
 ) -> CapacityDeps | int:
     try:
         api = build_scale_api(kubeconfig=settings.kubeconfig, context=settings.context)
@@ -261,7 +268,7 @@ def build_capacity_deps(
         )
         return 1
     policy_config = load_policy_config(settings.policy)
-    clock = SystemClock()
+    clock = clock or SystemClock()
     gate = PermissionGate(mode=RunMode.EXPERIMENT, clock=clock)
     executor = ScaleExecutor(
         api, gate, clock=clock, revert_step_pct=policy_config.max_replica_pct_change
@@ -314,22 +321,59 @@ def _finish(run: CapacityRun, settings: CapacitySettings) -> int:
         return 0
     report = build_capacity_report(run)
     print(render_capacity_text(report))
-    if settings.output is not None:
-        settings.output.write_text(report.model_dump_json(indent=2))
-        print(f"report written to {settings.output}")
-    return capacity_exit_code(run)
+    code = capacity_exit_code(run)
+    if settings.output is not None and not write_report(
+        settings.output, report.model_dump_json(indent=2)
+    ):
+        # The verdict stands; a clean run whose report was lost is still an error.
+        return code or 1
+    return code
+
+
+def _resolve_scale_spec(
+    settings: CapacitySettings, registry: TargetRegistry, planner: CapacityPlanner | None
+) -> CapacitySpec | int:
+    """Load the spec from file or plan it from intent; int is an exit code."""
+    if settings.spec_file is not None:
+        try:
+            spec = CapacitySpec.model_validate_json(Path(settings.spec_file).read_text())
+        except (OSError, ValidationError) as exc:
+            _error(f"could not load spec {settings.spec_file}: {exc}")
+            return 1
+        if settings.namespace is not None and settings.namespace != spec.namespace:
+            _error(
+                f"--namespace {settings.namespace!r} conflicts with the spec's "
+                f"namespace {spec.namespace!r}"
+            )
+            return 1
+        return spec
+    if settings.intent is None:
+        _error("scale requires --spec or --intent")
+        return 1
+    planned = plan_for_target(
+        plan_capacity,
+        settings.intent,
+        registry=registry,
+        target_id=settings.target_id,
+        namespace=settings.namespace,
+        model=settings.model,
+        policy=settings.policy,
+        planner=planner,
+    )
+    if isinstance(planned, PlanFailure):
+        _error(planned.reason)
+        return planned.exit_code
+    # The plan is the model's, so show it before anything is applied.
+    print(f"planned change:\n{planned.model_dump_json(indent=2, exclude_defaults=True)}")
+    return planned
 
 
 def run_scale(settings: CapacitySettings, deps: ScaleDeps | None = None) -> int:
     """Run one capacity change end to end and return the process exit code."""
-    if settings.spec_file is None:
-        _error("scale requires --spec")
-        return 1
-    try:
-        spec = CapacitySpec.model_validate_json(Path(settings.spec_file).read_text())
-    except (OSError, ValidationError) as exc:
-        _error(f"could not load spec {settings.spec_file}: {exc}")
-        return 1
+    registry = deps.lifecycle.registry if deps is not None else TargetRegistry(settings.store)
+    spec = _resolve_scale_spec(settings, registry, deps.planner if deps is not None else None)
+    if isinstance(spec, int):
+        return spec
     if spec.target_id != settings.target_id:
         _error(f"spec targets {spec.target_id!r} but --target is {settings.target_id!r}")
         return 1
@@ -338,7 +382,7 @@ def run_scale(settings: CapacitySettings, deps: ScaleDeps | None = None) -> int:
         run = run_capacity_lifecycle(spec, deps.lifecycle, dry_run_only=settings.dry_run)
         return _finish(run, settings)
 
-    lifecycle_deps = build_capacity_deps(settings, TargetRegistry(settings.store))
+    lifecycle_deps = build_capacity_deps(settings, registry)
     if isinstance(lifecycle_deps, int):
         return lifecycle_deps
     metrics = lifecycle_deps.metrics

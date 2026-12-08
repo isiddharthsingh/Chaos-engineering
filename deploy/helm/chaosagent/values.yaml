@@ -1,0 +1,78 @@
+# chaosagent — the in-cluster agent.
+#
+# Install into the chaos-agent-system namespace (the admission policies name
+# that namespace's ServiceAccounts, so the chart refuses any other):
+#
+#   helm install chaosagent deploy/helm/chaosagent \
+#     --namespace chaos-agent-system --create-namespace \
+#     --set target.environment=staging \
+#     --set 'namespaces={shop,checkout}'
+#
+# Prerequisites, installed separately: Kyverno (the admission gates — the chart
+# refuses to install its write grants without them), Chaos Mesh (faults), the
+# k6 operator (load), and a Prometheus that scrapes kube-state-metrics.
+
+image:
+  # Build it from this repository's Dockerfile and push it to your registry.
+  repository: chaosagent
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+target:
+  # How specs refer to this cluster (`target_id`); specs may also leave it out.
+  id: in-cluster
+  name: ""
+  # REQUIRED: dev | staging | prod. There is no default: the tier is the
+  # autonomy boundary, and prod is never chaos-capable through this agent.
+  environment: ""
+  # eks | aks | gke | kind | onprem
+  provider: ""
+
+# REQUIRED: the namespaces the agent may act in. For each one the chart installs
+# the experimenter Role + RoleBinding and the k6 scenario script. You opt each
+# namespace in yourself — the chart never labels a namespace:
+#
+#   kubectl label namespace <ns> chaos-enabled=true
+namespaces: []
+
+prometheus:
+  # Where the agent reads steady-state and capacity signals from.
+  url: http://prometheus.monitoring.svc:9090
+  # Remote-write endpoint k6 pushes load-test metrics to (needs Prometheus
+  # started with --web.enable-remote-write-receiver). Empty: load tests still
+  # run, but latency and error-rate SLOs cannot be read.
+  remoteWriteUrl: ""
+
+k6:
+  # Runner image override for mirrored or air-gapped registries.
+  image: ""
+
+auth:
+  # Name of an existing Secret holding the API bearer token under key `token`.
+  # Empty: the chart generates a random token once and keeps it across upgrades.
+  existingSecret: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# Run records and reports. Without persistence they live in an emptyDir and are
+# lost when the pod is replaced (running tests are torn down either way).
+persistence:
+  enabled: false
+  size: 1Gi
+  storageClassName: ""
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 256Mi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

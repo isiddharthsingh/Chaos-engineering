@@ -1,0 +1,29 @@
+chaosagent is installed for {{ .Values.target.id }} ({{ .Values.target.environment }}).
+It may act in: {{ join ", " .Values.namespaces }}
+
+1. Opt each namespace in (the chart never labels a namespace for you):
+{{- range .Values.namespaces }}
+     kubectl label namespace {{ . }} chaos-enabled=true
+{{- end }}
+
+2. Reach the agent and read its token:
+
+     kubectl -n {{ .Release.Namespace }} port-forward svc/chaosagent 8080:{{ .Values.service.port }} &
+     export CHAOSAGENT_AGENT_URL=http://127.0.0.1:8080
+     export CHAOSAGENT_API_TOKEN=$(kubectl -n {{ .Release.Namespace }} get secret {{ include "chaosagent.tokenSecret" . }} -o jsonpath='{.data.token}' | base64 -d)
+
+3. Run a test — "how many users can this hold before it has to scale?":
+
+     chaosagent agent info
+     chaosagent agent submit --spec examples/loadtest-frontend.json --dry-run
+     chaosagent agent submit --spec examples/loadtest-frontend.json
+{{- if eq .Values.target.environment "prod" }}
+
+This cluster is registered as prod: the policy engine refuses every chaos and
+load action here. Read-only use and reports still work.
+{{- end }}
+{{- if not .Values.prometheus.remoteWriteUrl }}
+
+prometheus.remoteWriteUrl is not set: load tests will run, but latency and
+error-rate SLOs cannot be read. Set it to your Prometheus remote-write endpoint.
+{{- end }}

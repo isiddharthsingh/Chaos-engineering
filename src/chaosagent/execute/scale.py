@@ -22,6 +22,7 @@ from typing import Any, Protocol
 from chaosagent.agents.permission import ActionBinding, PermissionGate
 from chaosagent.clock import Clock, SystemClock
 from chaosagent.domain.actions import ReplicaChange, WorkloadRef
+from chaosagent.execute.kubeconfig import build_api_client
 from chaosagent.execute.kubernetes import (
     EXPERIMENTER_USER,
     ExecutionDenied,
@@ -271,13 +272,10 @@ def build_scale_api(
     """Scale API that impersonates the experimenter ServiceAccount, so the
     namespaced RBAC genuinely bounds every scale write this process makes —
     the twin of ``build_experimenter_api``."""
-    from kubernetes import client, config
+    from kubernetes import client
 
-    configuration = client.Configuration()
-    config.load_kube_config(
-        config_file=kubeconfig, context=context, client_configuration=configuration
+    return _AppsScaleApi(
+        client.AppsV1Api(
+            build_api_client(kubeconfig=kubeconfig, context=context, impersonate=impersonate)
+        )
     )
-    api_client = client.ApiClient(configuration)
-    if impersonate:
-        api_client.set_default_header("Impersonate-User", impersonate)
-    return _AppsScaleApi(client.AppsV1Api(api_client))

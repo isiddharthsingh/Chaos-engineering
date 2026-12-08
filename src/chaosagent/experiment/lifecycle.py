@@ -7,132 +7,39 @@ Safety shape:
   * A breach in OBSERVE triggers the abort delete on the same tick, before any
     sleep. The whole machine is synchronous and beneath the LLM.
   * ROLLBACK always runs (idempotent delete + unbind), so no path leaves a CR
-    or an active write binding behind.
+    or an active write binding behind — including an interrupt (Ctrl-C or
+    SIGTERM) while a fault is live.
+  * "Admitted" is not "took effect": before the rollback delete, the engine's
+    own status is read, and a run whose fault or load never happened ends
+    FAILED instead of being scored as a resilience result.
 """
 
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable
-from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-
-from chaosagent.agents.permission import ActionBinding, PermissionGate
+from chaosagent.agents.permission import ActionBinding
 from chaosagent.clock import Clock
 from chaosagent.domain.actions import ProposedAction
 from chaosagent.domain.enums import ActionType
-from chaosagent.domain.policy import PolicyDecision
 from chaosagent.execute import AppliedExperiment, ExecutionDenied
+from chaosagent.experiment.run import (
+    ExperimentRun,
+    ExperimentState,
+    LifecycleDeps,
+    StateTransition,
+)
 from chaosagent.experiment.spec import ExperimentSpec
 from chaosagent.faults import compose_cr
 from chaosagent.load import compose_testrun
-from chaosagent.observe import (
-    HypothesisResult,
-    ScalarSource,
-    observe_until,
-    sample_window,
-)
-from chaosagent.policy import PolicyEngine
-from chaosagent.registry import TargetNotFoundError, TargetRegistry
+from chaosagent.observe import HypothesisResult, observe_until, sample_window
+from chaosagent.registry import TargetNotFoundError
 from chaosagent.resolve import resolve_action
 
-
-class ExperimentState(StrEnum):
-    PLAN = "plan"
-    PREFLIGHT = "preflight"
-    BASELINE = "baseline"
-    INJECT = "inject"
-    OBSERVE = "observe"
-    VERIFY = "verify"
-    ABORT = "abort"
-    ROLLBACK = "rollback"
-    REPORT = "report"
-    DONE = "done"
-    FAILED = "failed"
-
-
-class ExperimentExecutor(Protocol):
-    """The slice of the executor the lifecycle drives (fakeable in tests)."""
-
-    def dry_run(self, cr: dict[str, Any], binding: ActionBinding) -> None: ...
-
-    def apply(self, cr: dict[str, Any], binding: ActionBinding) -> AppliedExperiment: ...
-
-    def delete(self, applied: AppliedExperiment) -> None: ...
-
-
-@dataclass
-class LifecycleDeps:
-    """Everything the state machine touches, injected for determinism."""
-
-    registry: TargetRegistry
-    engine: PolicyEngine
-    gate: PermissionGate
-    executor: ExperimentExecutor
-    metrics: ScalarSource
-    clock: Clock
-    #: Live probes resolved outside the LLM: is the namespace opted in, and how
-    #: many chaosagent experiments already exist there.
-    namespace_chaos_enabled: Callable[[str], bool]
-    concurrent_experiments: Callable[[str], int]
-    #: Whether an alert/incident is firing for the namespace. None means "no
-    #: probe wired" and is treated as no incident; the live runner supplies one.
-    incident_active: Callable[[str], bool] | None = None
-    #: Whether a ConfigMap exists in a namespace — (namespace, name) -> bool. A
-    #: k6 TestRun referencing a missing script ConfigMap is admitted but never
-    #: starts any load, so PREFLIGHT refuses when this probe says missing. None
-    #: means "no probe wired"; the live runner supplies one.
-    configmap_exists: Callable[[str, str], bool] | None = None
-
-
-class StateTransition(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    state: ExperimentState
-    at: float
-
-
-class ExperimentRun(BaseModel):
-    """The full record of one run — everything the analyst needs to score it."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    run_id: str
-    spec: ExperimentSpec
-    state: ExperimentState = ExperimentState.PLAN
-    transitions: list[StateTransition] = Field(default_factory=list)
-    baseline_results: list[HypothesisResult] = Field(default_factory=list)
-    during_results: list[HypothesisResult] = Field(default_factory=list)
-    recovery_results: list[HypothesisResult] = Field(default_factory=list)
-    preflight: PolicyDecision | None = None
-    cr_name: str | None = None
-    cr_namespace: str | None = None
-    injected_at: float | None = None
-    breach_detected_at: float | None = None
-    aborted_at: float | None = None
-    abort_reason: str | None = None
-    failure_reason: str | None = None
-    #: Set if a teardown delete could not be confirmed (the fault self-reverts on
-    #: its own duration regardless — this flags that we could not verify it).
-    rollback_error: str | None = None
-    completed_at: float | None = None
-
-    @property
-    def aborted(self) -> bool:
-        return self.aborted_at is not None
-
-    @property
-    def failed_from(self) -> ExperimentState | None:
-        """The state the run was in when it failed (None unless FAILED)."""
-        if self.state is not ExperimentState.FAILED:
-            return None
-        for transition in reversed(self.transitions):
-            if transition.state is not ExperimentState.FAILED:
-                return transition.state
-        return None
+#: How long a delete may take to complete (finalizers) before it is reported
+#: as stuck, on the path that has no recovery window to wait through.
+_DELETE_GRACE_SECONDS = 30.0
 
 
 def _enter(run: ExperimentRun, state: ExperimentState, clock: Clock) -> None:
@@ -154,12 +61,67 @@ def _safe_delete(deps: LifecycleDeps, applied: AppliedExperiment, run: Experimen
     try:
         deps.executor.delete(applied)
     except Exception as exc:  # noqa: BLE001 — teardown must swallow everything
-        message = f"delete of {applied.name!r} failed: {exc}"
-        # Append, never overwrite: teardown now deletes two CRs (fault + load)
+        # Appended, never overwritten: teardown deletes two CRs (fault + load)
         # and a failed fault delete must not be masked by a later load failure.
-        run.rollback_error = (
-            f"{run.rollback_error}; {message}" if run.rollback_error else message
-        )
+        _note(run, f"delete of {applied.name!r} failed: {exc}")
+
+
+def _note(run: ExperimentRun, message: str) -> None:
+    run.rollback_error = f"{run.rollback_error}; {message}" if run.rollback_error else message
+
+
+def _never_took_effect(
+    deps: LifecycleDeps, applied: AppliedExperiment, what: str
+) -> str | None:
+    """Why ``applied`` never took effect according to its engine, or None if
+    it did, the engine cannot say, or no probe is wired. Must be called before
+    the resource is deleted."""
+    if deps.injection_status is None:
+        return None
+    try:
+        status = deps.injection_status(applied)
+    except Exception:  # noqa: BLE001 — an unanswerable probe is "unknown", not a verdict
+        return None
+    if status.injected is not False:
+        return None
+    return (
+        f"the {what} was admitted but never took effect: {applied.kind} "
+        f"{applied.name!r}: {status.detail or 'the engine reports it was never injected'}"
+    )
+
+
+def _confirm_deleted(
+    deps: LifecycleDeps,
+    applied: AppliedExperiment,
+    run: ExperimentRun,
+    *,
+    grace_seconds: float = 0.0,
+    interval_seconds: float = 1.0,
+) -> None:
+    """Record a delete that was accepted but has not completed. A finalizer
+    needs a moment to run, so a caller that has not already waited (the
+    recovery window does) passes ``grace_seconds`` to poll for that long."""
+    if deps.still_exists is None:
+        return
+    deadline = deps.clock.now() + grace_seconds
+    while True:
+        try:
+            lingering = deps.still_exists(applied)
+        except Exception as exc:  # noqa: BLE001 — teardown bookkeeping must never raise
+            _note(run, f"could not confirm {applied.kind} {applied.name!r} was removed: {exc}")
+            return
+        if not lingering:
+            return
+        remaining = deadline - deps.clock.now()
+        if remaining <= 0:
+            break
+        deps.clock.sleep(min(interval_seconds, remaining))
+    _note(
+        run,
+        f"{applied.kind} {applied.name!r} still exists after its delete was accepted "
+        "(a stuck finalizer?); it will block later experiments in "
+        f"{applied.namespace!r} until it is removed",
+    )
 
 
 def _describe_breach(spec: ExperimentSpec, breach: HypothesisResult) -> str:
@@ -231,7 +193,9 @@ def run_lifecycle(
     # by an inadmissible or misconfigured load is refused BEFORE any injection.
     load_cr: dict[str, Any] | None = None
     if spec.load is not None:
-        load_cr = compose_testrun(spec.load, namespace=spec.namespace)
+        load_cr = compose_testrun(
+            spec.load, namespace=spec.namespace, runner_image=deps.k6_image
+        )
         if deps.configmap_exists is not None:
             try:
                 script_exists = deps.configmap_exists(
@@ -274,6 +238,35 @@ def run_lifecycle(
         run.completed_at = clock.now()
         return run
 
+    live: list[AppliedExperiment] = []
+    try:
+        return _execute(spec, deps, run, binding, cr, load_cr, live)
+    except BaseException as exc:
+        # Ctrl-C, SIGTERM or an unexpected error with a fault live: remove what
+        # was applied and release the write slot before the interrupt carries on.
+        for applied in live:
+            _safe_delete(deps, applied, run)
+        deps.gate.unbind(binding)
+        if run.rollback_error:
+            # The run record dies with this frame; whoever catches the
+            # interrupt must still be able to say the teardown did not land.
+            exc.add_note(run.rollback_error)
+        raise
+
+
+def _execute(
+    spec: ExperimentSpec,
+    deps: LifecycleDeps,
+    run: ExperimentRun,
+    binding: ActionBinding,
+    cr: dict[str, Any],
+    load_cr: dict[str, Any] | None,
+    live: list[AppliedExperiment],
+) -> ExperimentRun:
+    """BASELINE onward. Everything applied is appended to ``live`` the moment
+    it exists, so the caller can tear it down if this is interrupted."""
+    clock = deps.clock
+
     # -- BASELINE: the steady state must hold before we may inject -------------
     _enter(run, ExperimentState.BASELINE, clock)
     try:
@@ -305,6 +298,7 @@ def run_lifecycle(
     except Exception as exc:
         deps.gate.unbind(binding)
         return _fail(run, clock, f"inject failed: {exc}")
+    live.append(applied)
     run.injected_at = applied.applied_at
 
     # Load rides the SAME policy-approved binding as the fault (the gate is
@@ -317,6 +311,7 @@ def run_lifecycle(
             _safe_delete(deps, applied, run)
             deps.gate.unbind(binding)
             return _fail(run, clock, f"load apply failed; deleted the fault CR: {exc}")
+        live.append(applied_load)
 
     # -- OBSERVE: poll until the fault's duration elapses or the SLO breaks ----
     _enter(run, ExperimentState.OBSERVE, clock)
@@ -339,6 +334,7 @@ def run_lifecycle(
         )
     run.during_results = list(outcome.results)
 
+    never_happened: str | None = None
     if outcome.breached and outcome.breach is not None:
         # AUTO-ABORT: the deletes happen on the breaching tick, before any
         # sleep or bookkeeping. This path is deterministic and beneath the LLM.
@@ -350,6 +346,12 @@ def run_lifecycle(
         run.abort_reason = _describe_breach(spec, outcome.breach)
         _enter(run, ExperimentState.ABORT, clock)
     else:
+        # The hypotheses held for the whole window — but only a fault (and
+        # load) that actually happened makes that a result. Ask the engines
+        # now, while the resources still exist to be asked about.
+        never_happened = _never_took_effect(deps, applied, "fault")
+        if never_happened is None and applied_load is not None:
+            never_happened = _never_took_effect(deps, applied_load, "load")
         _enter(run, ExperimentState.VERIFY, clock)
 
     # -- ROLLBACK: idempotent delete, release the write slot, watch recovery ---
@@ -360,6 +362,25 @@ def run_lifecycle(
     if applied_load is not None:
         _safe_delete(deps, applied_load, run)
     deps.gate.unbind(binding)
+    if never_happened is not None:
+        # No recovery window follows (there is nothing to recover from), so
+        # give the finalizers their moment here before calling a delete stuck.
+        run.no_effect_reason = never_happened
+        for resource in (applied, applied_load):
+            if resource is not None:
+                _confirm_deleted(
+                    deps,
+                    resource,
+                    run,
+                    grace_seconds=_DELETE_GRACE_SECONDS,
+                    interval_seconds=spec.observe_interval_seconds,
+                )
+        return _fail(
+            run,
+            clock,
+            f"{never_happened}. The steady state held because nothing was done to it; "
+            "this run says nothing about resilience",
+        )
     try:
         run.recovery_results = list(
             sample_window(
@@ -373,7 +394,12 @@ def run_lifecycle(
     except Exception as exc:
         # The experiment already ran and rolled back; losing recovery samples
         # must not discard the whole run — record it and still report.
-        run.rollback_error = (run.rollback_error or "") + f" recovery sampling failed: {exc}"
+        _note(run, f"recovery sampling failed: {exc}")
+    # The recovery window has given finalizers time to run; anything still
+    # present now is stuck.
+    _confirm_deleted(deps, applied, run)
+    if applied_load is not None:
+        _confirm_deleted(deps, applied_load, run)
 
     _enter(run, ExperimentState.REPORT, clock)
     _enter(run, ExperimentState.DONE, clock)

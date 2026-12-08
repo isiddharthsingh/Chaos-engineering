@@ -5,12 +5,12 @@ PLAN -> PREFLIGHT -> BASELINE -> INJECT -> OBSERVE -> VERIFY/ABORT -> ROLLBACK
 the LLM: the planner may author the spec, but nothing here consults a model.
 """
 
-from chaosagent.experiment.lifecycle import (
+from chaosagent.experiment.lifecycle import run_lifecycle
+from chaosagent.experiment.run import (
     ExperimentRun,
     ExperimentState,
     LifecycleDeps,
     StateTransition,
-    run_lifecycle,
 )
 from chaosagent.experiment.spec import ExperimentSpec
 

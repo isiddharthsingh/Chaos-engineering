@@ -2,10 +2,10 @@
 # Live verification of the in-cluster guardrail spine against the kind rig.
 #
 # Asserts, against a REAL API server + Kyverno admission webhook:
-#   1. a Deployment scale of >50% in a chaos-enabled namespace is DENIED,
-#   2. a scale within the +/-50% cap is ALLOWED
-#      (both repeated AS the experimenter SA — the identity the Phase 3 scale
-#       executor impersonates),
+#   1. a Deployment scale of >50% by the agent in a chaos-enabled namespace is
+#      DENIED (as the experimenter SA — the identity every executor impersonates),
+#   2. an agent scale within the +/-50% cap is ALLOWED, and the cap binds NOBODY
+#      ELSE (the HPA, humans and pipelines write the same /scale subresource),
 #   3. the observer ServiceAccount CANNOT delete (RBAC least privilege),
 #   4. the experimenter has NO cluster-wide write binding,
 #   5. HPA bound changes are capped (cap-hpa-bounds, paired with the HPA grant).
@@ -29,36 +29,51 @@ echo ">> [1/4] replica-cap: create a 4-replica deployment, then over-scale it"
 kubectl -n "${NS}" create deployment "${DEP}" --image=registry.k8s.io/pause:3.9 --replicas=4
 kubectl -n "${NS}" rollout status deploy/"${DEP}" --timeout=60s >/dev/null
 
+# The caps bind the AGENT'S write identity — the one every chaosagent executor
+# impersonates — and nobody else (see the last two checks of this section).
+EXP="system:serviceaccount:chaos-agent-system:agent-experimenter"
+
 # +50% (4 -> 6) is at the cap and must be allowed.
-if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=6 >/dev/null 2>&1; then
-  pass "scale 4->6 (+50%, at cap) allowed"
+if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=6 --as="${EXP}" >/dev/null 2>&1; then
+  pass "scale 4->6 (+50%, at cap) as the experimenter allowed"
 else
-  fail "scale 4->6 should be allowed but was denied"
+  fail "scale 4->6 as the experimenter should be allowed but was denied"
 fi
 
 # 6 -> 12 (+100%) must be denied by cap-replica-change.
-if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=12 2>/tmp/deny.txt; then
-  fail "scale 6->12 (+100%) should be DENIED but was allowed"
-else
-  grep -q "replica-cap" /tmp/deny.txt && pass "scale 6->12 (+100%) denied by replica-cap" \
-    || fail "denied, but not by our policy: $(cat /tmp/deny.txt)"
-fi
-
-# The same two cases AS THE EXPERIMENTER: the identity the chaosagent scale
-# executor impersonates must be able to make in-cap /scale patches and must be
-# stopped at admission for out-of-cap ones (Phase 3 capacity spine).
-EXP="system:serviceaccount:chaos-agent-system:agent-experimenter"
 if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=12 --as="${EXP}" 2>/tmp/deny.txt; then
   fail "scale 6->12 as the experimenter should be DENIED but was allowed"
 else
-  grep -q "replica-cap" /tmp/deny.txt && pass "scale 6->12 as the experimenter denied by replica-cap" \
+  grep -q "replica-cap" /tmp/deny.txt && pass "scale 6->12 (+100%) as the experimenter denied by replica-cap" \
     || fail "denied, but not by our policy: $(cat /tmp/deny.txt)"
 fi
+
+# 6 -> 0 (-100%) must be a clean replica-cap denial too. A Scale at 0 replicas
+# omits spec.replicas; the policy used to fail with "invalid operand" here.
+if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=0 --as="${EXP}" 2>/tmp/deny.txt; then
+  fail "scale 6->0 as the experimenter should be DENIED but was allowed"
+else
+  grep -q "\[replica-cap\] replica change" /tmp/deny.txt \
+    && pass "scale 6->0 (-100%) as the experimenter denied by replica-cap" \
+    || fail "denied, but not cleanly by our policy: $(cat /tmp/deny.txt)"
+fi
+
 if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=4 --as="${EXP}" >/dev/null 2>&1; then
   pass "scale 6->4 (-33%, in cap) as the experimenter allowed"
 else
   fail "the experimenter should be able to make an in-cap /scale patch"
 fi
+
+# The cap must NOT bind anyone else. The HorizontalPodAutoscaler, a human and a
+# deploy pipeline all write the same /scale subresource; unscoped, this policy
+# refused the HPA's own 1->2 scale-up under load (seen live). The caller of
+# this script stands in for "not the agent".
+if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=12 >/dev/null 2>/tmp/deny.txt; then
+  pass "scale 4->12 (+200%) by a non-agent identity allowed (the cap binds only the agent)"
+else
+  fail "the replica cap must not bind non-agent identities: $(cat /tmp/deny.txt)"
+fi
+kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=4 >/dev/null
 
 echo ">> [2/4] observer RBAC is read-only"
 OBS="system:serviceaccount:chaos-agent-system:agent-observer"
@@ -122,17 +137,23 @@ fi
 if kubectl get clusterpolicy cap-hpa-bounds >/dev/null 2>&1; then
   kubectl -n "${NS}" autoscale deployment "${DEP}" --min=4 --max=8 >/dev/null
   # max 8 -> 12 (+50%) is at the cap and must be allowed.
-  if kubectl -n "${NS}" patch hpa "${DEP}" --type=merge -p '{"spec":{"maxReplicas":12}}' >/dev/null 2>&1; then
-    pass "HPA maxReplicas 8->12 (+50%, at cap) allowed"
+  if kubectl -n "${NS}" patch hpa "${DEP}" --as="${EXP}" --type=merge -p '{"spec":{"maxReplicas":12}}' >/dev/null 2>&1; then
+    pass "HPA maxReplicas 8->12 (+50%, at cap) as the experimenter allowed"
   else
-    fail "HPA maxReplicas 8->12 should be allowed but was denied"
+    fail "HPA maxReplicas 8->12 as the experimenter should be allowed but was denied"
   fi
   # max 12 -> 20 (+67%) must be denied by cap-hpa-bounds.
-  if kubectl -n "${NS}" patch hpa "${DEP}" --type=merge -p '{"spec":{"maxReplicas":20}}' 2>/tmp/deny.txt; then
-    fail "HPA maxReplicas 12->20 (+67%) should be DENIED but was allowed"
+  if kubectl -n "${NS}" patch hpa "${DEP}" --as="${EXP}" --type=merge -p '{"spec":{"maxReplicas":20}}' 2>/tmp/deny.txt; then
+    fail "HPA maxReplicas 12->20 (+67%) as the experimenter should be DENIED but was allowed"
   else
-    grep -q "replica-cap" /tmp/deny.txt && pass "HPA maxReplicas 12->20 (+67%) denied by replica-cap" \
+    grep -q "replica-cap" /tmp/deny.txt && pass "HPA maxReplicas 12->20 (+67%) as the experimenter denied by replica-cap" \
       || fail "denied, but not by our policy: $(cat /tmp/deny.txt)"
+  fi
+  # ...and, like the replica cap, only the agent is bound.
+  if kubectl -n "${NS}" patch hpa "${DEP}" --type=merge -p '{"spec":{"maxReplicas":20}}' >/dev/null 2>/tmp/deny.txt; then
+    pass "HPA maxReplicas 12->20 by a non-agent identity allowed (the cap binds only the agent)"
+  else
+    fail "the HPA bounds cap must not bind non-agent identities: $(cat /tmp/deny.txt)"
   fi
   kubectl -n "${NS}" delete hpa "${DEP}" >/dev/null 2>&1 || true
 else

@@ -55,3 +55,10 @@ class PolicyConfig(BaseModel):
     max_fault_ratio: float = Field(default=0.5, gt=0.0, le=1.0)
     #: Concurrency ceiling: how many experiments may run against one target.
     max_concurrent_experiments: int = Field(default=1, ge=1)
+    #: Most simulated users a single load test may reach.
+    max_load_users: int = Field(default=2000, ge=1)
+    #: Longest a single load test may generate load (ramps and holds included).
+    max_load_duration_seconds: int = Field(default=1800, gt=0)
+    #: Most load-generator pods one load test may start. The admission twin is
+    #: ``cap-k6-parallelism``.
+    max_load_parallelism: int = Field(default=10, ge=1)

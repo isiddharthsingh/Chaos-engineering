@@ -1,0 +1,13 @@
+apiVersion: v2
+name: chaosagent
+description: >-
+  The chaosagent in-cluster agent: run load tests, chaos experiments and bounded
+  capacity changes against this cluster over an authenticated API.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+keywords:
+  - chaos-engineering
+  - load-testing
+  - capacity

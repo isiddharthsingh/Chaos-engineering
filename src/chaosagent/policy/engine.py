@@ -168,6 +168,45 @@ def _fault_blast_radius(action: ProposedAction, config: PolicyConfig) -> Iterabl
         )
 
 
+def _load_cap(action: ProposedAction, config: PolicyConfig) -> Iterable[Violation]:
+    """A load test may not exceed the configured users, duration, or number of
+    load-generator pods. Fails closed: a load action that does not declare its
+    shape cannot be judged, so it is refused rather than waved through."""
+    if action.action_type is not ActionType.APPLY_LOAD:
+        return
+    load = action.load
+    if load is None:
+        yield Violation(
+            rule="load-cap",
+            message="apply_load must declare its load shape (users, duration, parallelism)",
+        )
+        return
+    if load.peak_users > config.max_load_users:
+        yield Violation(
+            rule="load-cap",
+            message=(
+                f"load peaks at {load.peak_users} users, over the cap of "
+                f"{config.max_load_users}"
+            ),
+        )
+    if load.duration_seconds > config.max_load_duration_seconds:
+        yield Violation(
+            rule="load-cap",
+            message=(
+                f"load runs for {load.duration_seconds}s, over the cap of "
+                f"{config.max_load_duration_seconds}s"
+            ),
+        )
+    if load.parallelism > config.max_load_parallelism:
+        yield Violation(
+            rule="load-cap",
+            message=(
+                f"load uses {load.parallelism} generator pods, over the cap of "
+                f"{config.max_load_parallelism}"
+            ),
+        )
+
+
 def _require_ttl(action: ProposedAction, config: PolicyConfig) -> Iterable[Violation]:
     """Chaos and load actions must declare a bounded TTL under the ceiling."""
     if not action.action_type.is_chaos:
@@ -223,6 +262,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     _replica_cap,
     _fault_duration_cap,
     _fault_blast_radius,
+    _load_cap,
     _require_ttl,
     _single_experiment,
     _incident_freeze,

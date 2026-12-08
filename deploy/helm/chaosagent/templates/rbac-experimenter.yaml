@@ -1,0 +1,33 @@
+# Experimenter tier: write access, namespace-scoped by construction — one Role
+# and RoleBinding per listed namespace, never a ClusterRoleBinding. The rules
+# are files/rbac/experimenter-rules.yaml, kept identical to
+# config/rbac/02-experimenter-role.yaml by tests/test_helm_chart.py.
+{{- range .Values.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: chaos-agent-experimenter
+  namespace: {{ . }}
+  labels:
+    {{- include "chaosagent.labels" $ | nindent 4 }}
+    chaosagent.dev/capability-tier: experimenter
+rules:
+{{ $.Files.Get "files/rbac/experimenter-rules.yaml" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: chaos-agent-experimenter
+  namespace: {{ . }}
+  labels:
+    {{- include "chaosagent.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: chaos-agent-experimenter
+subjects:
+  - kind: ServiceAccount
+    name: agent-experimenter
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

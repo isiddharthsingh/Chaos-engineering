@@ -5,9 +5,10 @@
 # chaosagent RBAC + policy bundle. This is enough to live-verify the guardrail
 # spine (Phase 0).
 #
-# Full rig (--with-rig, slower): also installs kube-prometheus-stack, Chaos Mesh,
+# Full rig (--with-rig, slower): also installs kube-prometheus-stack (with the
+# remote-write receiver k6 reports to), metrics-server (for HPAs), Chaos Mesh,
 # k6-operator, OpenCost (the Phase 3 cost signal), and the Online Boutique demo
-# app for the chaos + capacity loops.
+# app for the chaos, capacity and load-test loops.
 #
 # The full rig needs roughly 4 GiB of free memory in the Docker VM; when the
 # VM is over-committed the node SystemOOM-kills Prometheus and Kyverno.
@@ -70,6 +71,9 @@ echo ">> applying chaosagent RBAC + base policy bundle"
 kubectl apply -f "${ROOT}/config/rbac/00-namespace-and-serviceaccounts.yaml"
 kubectl apply -f "${ROOT}/config/rbac/01-observer-clusterrole.yaml"
 kubectl apply -f "${ROOT}/config/rbac/02-experimenter-role.yaml"
+# The in-cluster agent's bridge between the tiers: agent-observer may act as
+# agent-experimenter and as nobody else (only `chaosagent serve` in a pod uses it).
+kubectl apply -f "${ROOT}/config/rbac/03-agent-runtime.yaml"
 # Built-in-kind policies apply now; chaos-CR policies need Chaos Mesh CRDs first
 # (applied in the --with-rig branch below).
 apply_policy_with_retry "${ROOT}/config/policies/kyverno/cap-replica-change.yaml"
@@ -81,8 +85,20 @@ if [[ "${WITH_RIG}" == "1" ]]; then
   echo ">> installing kube-prometheus-stack"
   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
   helm repo update >/dev/null
+  # The remote-write receiver is what lets k6 push its request timings into
+  # Prometheus: without it a load test still sees scaling, but cannot read
+  # latency or error-rate SLOs.
   helm upgrade --install kps prometheus-community/kube-prometheus-stack \
-    -n monitoring --create-namespace --wait --timeout 10m
+    -n monitoring --create-namespace \
+    --set prometheus.prometheusSpec.enableRemoteWriteReceiver=true \
+    --wait --timeout 10m
+
+  echo ">> installing metrics-server (HorizontalPodAutoscalers read CPU from it)"
+  # kind's kubelets serve self-signed certificates, hence --kubelet-insecure-tls.
+  helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/ >/dev/null 2>&1 || true
+  helm repo update >/dev/null
+  helm upgrade --install metrics-server metrics-server/metrics-server \
+    -n kube-system --set 'args={--kubelet-insecure-tls}' --wait --timeout 5m
 
   echo ">> installing Chaos Mesh"
   helm repo add chaos-mesh https://charts.chaos-mesh.org >/dev/null 2>&1 || true
@@ -107,8 +123,16 @@ if [[ "${WITH_RIG}" == "1" ]]; then
   helm upgrade --install k6-operator grafana/k6-operator \
     -n k6-operator --create-namespace --wait --timeout 5m
 
-  echo ">> applying k6 load Kyverno policy (k6 CRDs now exist)"
-  apply_policy_with_retry "${ROOT}/config/policies/kyverno/load/require-chaos-namespace-k6.yaml"
+  echo ">> applying k6 load Kyverno policies (k6 CRDs now exist)"
+  for policy in "${ROOT}"/config/policies/kyverno/load/*.yaml; do
+    apply_policy_with_retry "${policy}"
+  done
+
+  echo ">> installing the k6 scenario script every load test runs"
+  # Installed by the operator, never by the agent: the experimenter role holds
+  # no ConfigMap write grant, and `chaosagent loadtest` refuses to start if the
+  # installed script differs from the one its own version ships.
+  kubectl apply -f "${ROOT}/config/load/k6-scenario-configmap.yaml"
 
   echo ">> installing OpenCost (Phase 3 cost signal), wired to the kps Prometheus"
   helm repo add opencost https://opencost.github.io/opencost-helm-chart >/dev/null 2>&1 || true

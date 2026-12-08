@@ -22,5 +22,17 @@ max_fault_ratio: 0.5
 # One experiment at a time per target.
 max_concurrent_experiments: 1
 
+# Load tests (apply_load). A load test is self-bounding like a fault: its
+# profile is finite, and these cap how big and how long it may be.
+# Most simulated users a single load test may reach.
+max_load_users: 2000
+
+# Longest a single load test may generate load, ramps and holds included (30m).
+max_load_duration_seconds: 1800
+
+# Most k6 runner pods one load test may start. The admission twin is
+# config/policies/kyverno/load/cap-k6-parallelism.yaml.
+max_load_parallelism: 10
+
 # NOTE: the prod freeze is unconditional in the engine (not a config knob), so a
 # policy file cannot disable the "no state change against prod" invariant.

@@ -42,7 +42,7 @@ mode; the rest arrive with the lifecycle in Phase 1+.
 | Agent | Role |
 |---|---|
 | Orchestrator | Turns user intent into a set of experiments; owns the run. |
-| Planner | Designs each experiment (hypothesis as PromQL thresholds, fault type, blast-radius caps, abort conditions); emits a Chaos Mesh CRD — never raw destructive calls. |
+| Planner | Designs one test from plain English on read-only tools: an experiment (hypothesis as PromQL thresholds, fault type, blast-radius caps), a load test (journey, user profile, SLO) or a bounded replica change. Emits a typed spec — never a raw destructive call, never a load script. `--intent` on `run`/`loadtest`/`scale`, or `plan` to get the spec without running it. |
 | Safety/Policy checker | Deterministic (policy engine + Kyverno/RBAC) + an LLM sanity pass; blocks prod/out-of-scope targets. |
 | Executor | Applies the CRD via a permissioned MCP channel; drives k6/Locust load. |
 | Observer | Continuously queries Prometheus/Grafana; on SLO breach triggers the native engine stop — the deterministic auto-abort. |
@@ -87,11 +87,16 @@ registry, so a caller cannot spoof `environment: dev` for a prod target. Rules
 Every structural rule except `single-experiment` and `revert-admissible` has a
 Kyverno admission twin under `config/policies/kyverno` (`cap-replica-change` —
 which matches the `/scale` subresource, so a scale dry-run is a live policy
-check — `cap-hpa-bounds`, `cap-blast-radius`, `require-chaos-namespace` — plus
-its `-k6` and `-litmus` twins for kinds the chaos policies don't match — and
-`require-experiment-ttl`), so the caps hold even if a CR is applied by hand.
-`revert-admissible` is deliberately engine-only: an admission twin would also
-constrain human operators, who can revert in two steps.
+check — `cap-hpa-bounds`, `cap-k6-parallelism`, `cap-blast-radius`,
+`require-chaos-namespace` — plus its `-k6` and `-litmus` twins for kinds the
+chaos policies don't match — and `require-experiment-ttl`), so the caps hold
+even if the agent's own pre-flight is bypassed. The three capacity and load
+caps (`cap-replica-change`, `cap-hpa-bounds`, `cap-k6-parallelism`) bind the
+agent's write identity only: unscoped, the replica cap refused the cluster's
+own HorizontalPodAutoscaler a 1 → 2 scale-up during a load test, and a
+guardrail on the agent must not disable the autoscaling it is there to study.
+`revert-admissible` is deliberately engine-only: the agent's auto-revert is the
+only thing it protects.
 
 Caps live in `config/policies/engine.yaml` (single source of truth). The Kyverno
 bundle mirrors the structural rules server-side; `tests/test_manifests.py` fails
@@ -174,6 +179,82 @@ the `cap-hpa-bounds` admission policy (same ±50% shape) lands before the
 experimenter's `horizontalpodautoscalers` grant, and `test_manifests.py` fails
 the build if the pairing drifts. This phase recommends bounds
 (`set-hpa-bounds` in reports); it does not move them autonomously.
+
+## The load-test lifecycle
+
+"How many users can this hold before it has to scale?" is the third action
+family through the spine (`src/chaosagent/loadtest`, action type `apply_load`):
+
+```
+spec -> PLAN -> PREFLIGHT (registry -> live probes -> engine incl. load-cap
+      -> bind -> TestRun server-side dry-run -> installed-script check)
+      -> BASELINE -> START (k6 runner up) -> RAMP (tick: users, replicas, SLO)
+      -> VERIFY | ABORT on breach -> TEARDOWN (delete + unbind) -> REPORT
+```
+
+- **The model never writes a load script.** `LoadTestSpec` declares a journey
+  (HTTP requests to Services in the spec's own namespace — other namespaces
+  and external hosts are refused at validation, and bare hosts are rewritten
+  to `<service>.<namespace>.svc`), a profile (staircase or explicit steps) and
+  an SLO. One reviewed script, `scenario.js`, interprets it; it is installed
+  as a ConfigMap by the operator, and PREFLIGHT refuses to start if the
+  installed copy is not the one this version ships.
+- **Self-bounding twice over.** The profile is finite, and k6 enforces the SLO
+  thresholds on itself (per step, each with its own warm-up), so the load ends
+  even if the agent is gone. The lifecycle reads the same numbers on every
+  tick (k6 pushes them to Prometheus by remote write) and deletes the
+  `TestRun` on the breaching tick.
+- **Planned users must be running users.** k6 enforces its thresholds per
+  runner pod, and the operator reports `started` until every runner is done,
+  so a single runner stopping early is invisible in the `TestRun`. The
+  lifecycle reads the exited runner pods on every tick and ends the test on
+  the first one, rather than attribute the full planned load to the survivors.
+  The pod's exit code says why: 99 is k6 stopping on a threshold (a measured
+  limit); anything else is the load generator failing, and the run is failed
+  with no capacity figure instead of reporting where the generator died.
+- **The answer comes from what was observed.** Each tick records the planned
+  users and the workload's replica count; a rise is a scale event attributed
+  to the users running at that moment. A level counts as held only if its
+  whole step met the SLO; the test stops at the first step that did not. The
+  report states users before the first scale-up, each scale event, the
+  sustained maximum, the breaking point if there was one, and advisory fixes
+  (for example `raise-hpa-max` when the HPA hit its ceiling, or
+  `fix-hpa-metrics` when the HPA could not read the metric it scales on).
+- **Caps.** `load-cap` bounds users, duration and runner pods
+  (`engine.yaml`); `cap-k6-parallelism` is the admission twin for runner pods,
+  scoped to the agent's identity; `require-chaos-namespace-k6` confines
+  `TestRun`s to opted-in namespaces.
+
+See [`load-testing.md`](load-testing.md) for the operator's view.
+
+## The installed agent
+
+`chaosagent serve` (`src/chaosagent/server`) runs the three lifecycles inside
+the cluster behind a small HTTP API; [`in-cluster-agent.md`](in-cluster-agent.md)
+is the install and operations guide.
+
+- **Same code path.** A submitted spec is validated into the same typed model
+  and handed to the same lifecycle with live dependencies; the agent registers
+  exactly one target (its own cluster) from its configuration, with no default
+  environment tier.
+- **One run at a time.** A single worker drains a bounded queue, matching the
+  gate's single binding slot and the `single-experiment` rule. Records are
+  journalled one file per run.
+- **Stopping is always possible.** The run's clock is abortable: an abort, a
+  `SIGTERM` or a shutdown interrupts the lifecycle wherever it is sleeping,
+  and every lifecycle's interrupt path tears down the fault or load (or
+  reverts an unverified replica change) and releases the binding before it
+  lets go. On start-up the agent sweeps its namespaces for anything a killed
+  process left and marks unfinished runs `interrupted`; nothing is resumed.
+- **Identity.** The pod runs as `agent-observer` and impersonates
+  `agent-experimenter` for writes; its right to impersonate is a namespaced
+  Role pinned to that one ServiceAccount, so the Kyverno policies that bind the
+  experimenter's identity bind the agent exactly as they bind the CLI.
+- **No model in the cluster.** The image installs the `cluster` extra
+  (Kubernetes client only). Planning is a client-side act that yields a spec.
+- **The API is a control surface.** Bearer-token auth on every route but the
+  probes, refusal to bind a non-loopback address without a token, request size
+  and queue limits, optional TLS.
 
 ## Credential / safety model
 
