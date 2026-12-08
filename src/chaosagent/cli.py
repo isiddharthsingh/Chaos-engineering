@@ -126,6 +126,9 @@ def _cmd_scale(args: argparse.Namespace) -> int:
         target_id=args.target,
         store=args.store,
         spec_file=args.spec,
+        intent=args.intent,
+        namespace=args.namespace,
+        model=args.model,
         prometheus_url=args.prom_url,
         kubeconfig=args.kubeconfig,
         context=args.context,
@@ -240,9 +243,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="apply one bounded replica change (baseline -> apply -> verify or auto-revert)",
     )
     scale.add_argument("--target", required=True, help="registered target id")
-    scale.add_argument(
-        "--spec", type=Path, required=True, help="path to a CapacitySpec JSON document"
-    )
+    scale_source = scale.add_mutually_exclusive_group(required=True)
+    scale_source.add_argument("--spec", type=Path, help="path to a CapacitySpec JSON document")
+    _add_intent_flags(scale, scale_source)
     scale.add_argument("--prom-url", help="Prometheus base URL (or CHAOSAGENT_PROMETHEUS_URL)")
     scale.add_argument("--kubeconfig", help="kubeconfig path (default: standard discovery)")
     scale.add_argument("--context", help="kubeconfig context")

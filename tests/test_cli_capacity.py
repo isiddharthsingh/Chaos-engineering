@@ -7,12 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from chaosagent.agents.permission import PermissionGate, RunMode
-from chaosagent.capacity import CapacityDeps, CapacitySpec, WorkloadRef
+from capacity_rig import REF, SPEC, registry, scale_deps, spec_file
+from chaosagent.capacity import CapacitySpec, WorkloadRef
 from chaosagent.capacity.runner import (
     CapacitySettings,
     RecommendDeps,
-    ScaleDeps,
     run_recommend,
     run_scale,
 )
@@ -23,68 +22,7 @@ from chaosagent.capacity.signals import (
     memory_p95_utilization_query,
     replicas_query,
 )
-from chaosagent.domain.enums import EnvironmentTier, TargetKind
-from chaosagent.domain.targets import CredentialRef, Target
-from chaosagent.execute import ScaleExecutor
-from chaosagent.policy import PolicyEngine
-from chaosagent.registry import TargetRegistry
-from fakes import FakeClock, FakeScaleApi, ScriptedPrometheus
-
-_QUERY = "latency_p95"
-_REF = WorkloadRef(kind="deployment", name="cartservice")
-
-_SPEC = {
-    "title": "right-size cartservice to observed load",
-    "target_id": "kind-local",
-    "namespace": "boutique",
-    "workload": {"kind": "deployment", "name": "cartservice"},
-    "desired_replicas": 3,
-    "hypotheses": [
-        {"name": "latency", "query": _QUERY, "comparator": "<", "threshold": 200.0}
-    ],
-    "ttl_seconds": 300,
-    "observe_interval_seconds": 5.0,
-    "baseline_seconds": 10,
-    "settle_seconds": 30,
-}
-
-
-def _registry() -> TargetRegistry:
-    registry = TargetRegistry()
-    registry.register(
-        Target(
-            id="kind-local",
-            name="Local kind rig",
-            kind=TargetKind.KUBERNETES,
-            environment=EnvironmentTier.DEV,
-            allowed_namespaces=["boutique"],
-            credential=CredentialRef(service_account="agent-experimenter"),
-        )
-    )
-    return registry
-
-
-def _scale_deps(
-    values: list[float | None], *, current: int = 4
-) -> tuple[ScaleDeps, FakeScaleApi]:
-    clock = FakeClock()
-    gate = PermissionGate(mode=RunMode.EXPERIMENT, clock=clock)
-    api = FakeScaleApi(current=current)
-    lifecycle = CapacityDeps(
-        registry=_registry(),
-        engine=PolicyEngine(),
-        gate=gate,
-        executor=ScaleExecutor(api, gate, clock=clock),
-        metrics=ScriptedPrometheus({_QUERY: values}),
-        clock=clock,
-    )
-    return ScaleDeps(lifecycle=lifecycle), api
-
-
-def _spec_file(tmp_path: Path, spec: dict[str, object] | None = None) -> Path:
-    path = tmp_path / "capacity.json"
-    path.write_text(json.dumps(spec or _SPEC))
-    return path
+from fakes import ScriptedPrometheus
 
 
 class FakeCost:
@@ -103,14 +41,14 @@ def _recommend_deps(
     cost: FakeCost | None = None,
 ) -> RecommendDeps:
     series: dict[str, list[float | None | Exception]] = {
-        replicas_query("boutique", _REF): [replicas],
-        cpu_avg_utilization_query("boutique", _REF, lookback_minutes=60): [cpu_avg],
-        cpu_p95_utilization_query("boutique", _REF, lookback_minutes=60): [None],
-        memory_avg_utilization_query("boutique", _REF, lookback_minutes=60): [None],
-        memory_p95_utilization_query("boutique", _REF, lookback_minutes=60): [None],
+        replicas_query("boutique", REF): [replicas],
+        cpu_avg_utilization_query("boutique", REF, lookback_minutes=60): [cpu_avg],
+        cpu_p95_utilization_query("boutique", REF, lookback_minutes=60): [None],
+        memory_avg_utilization_query("boutique", REF, lookback_minutes=60): [None],
+        memory_p95_utilization_query("boutique", REF, lookback_minutes=60): [None],
     }
     return RecommendDeps(
-        metrics=ScriptedPrometheus(series), registry=_registry(), cost=cost
+        metrics=ScriptedPrometheus(series), registry=registry(), cost=cost
     )
 
 
@@ -120,10 +58,10 @@ def _recommend_deps(
 def test_verified_scale_exits_0_and_writes_the_report(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    deps, api = _scale_deps([100.0])
+    deps, api = scale_deps([100.0])
     output = tmp_path / "report.json"
     settings = CapacitySettings(
-        target_id="kind-local", spec_file=_spec_file(tmp_path), output=output
+        target_id="kind-local", spec_file=spec_file(tmp_path), output=output
     )
     assert run_scale(settings, deps) == 0
     assert api.current == 3  # the change was kept
@@ -136,17 +74,17 @@ def test_verified_scale_exits_0_and_writes_the_report(
 
 def test_preflight_denial_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # 4->2: the revert-admissible rule refuses before anything is written.
-    deps, api = _scale_deps([100.0])
-    spec = dict(_SPEC, desired_replicas=2)
-    settings = CapacitySettings(target_id="kind-local", spec_file=_spec_file(tmp_path, spec))
+    deps, api = scale_deps([100.0])
+    spec = dict(SPEC, desired_replicas=2)
+    settings = CapacitySettings(target_id="kind-local", spec_file=spec_file(tmp_path, spec))
     assert run_scale(settings, deps) == 2
     assert api.current == 4 and api.patches == []
     assert "revert-admissible" in capsys.readouterr().out
 
 
 def test_settle_breach_exits_3(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    deps, api = _scale_deps([100.0, 100.0, 100.0, 100.0, 500.0])
-    settings = CapacitySettings(target_id="kind-local", spec_file=_spec_file(tmp_path))
+    deps, api = scale_deps([100.0, 100.0, 100.0, 100.0, 500.0])
+    settings = CapacitySettings(target_id="kind-local", spec_file=spec_file(tmp_path))
     assert run_scale(settings, deps) == 3
     assert api.current == 4  # auto-reverted
     assert "auto-reverted" in capsys.readouterr().out
@@ -155,7 +93,7 @@ def test_settle_breach_exits_3(tmp_path: Path, capsys: pytest.CaptureFixture[str
 def test_failed_revert_exits_1_not_3(tmp_path: Path) -> None:
     # Exit 3 promises "auto-reverted"; if the revert patch failed, the workload
     # may still be at the new count — that is an error, not a revert.
-    deps, api = _scale_deps([100.0, 100.0, 100.0, 100.0, 500.0])
+    deps, api = scale_deps([100.0, 100.0, 100.0, 100.0, 500.0])
     original_patch = api.patch_scale
 
     def failing_revert(
@@ -166,7 +104,7 @@ def test_failed_revert_exits_1_not_3(tmp_path: Path) -> None:
         original_patch(kind, name, namespace, replicas, dry_run=dry_run)
 
     api.patch_scale = failing_revert  # type: ignore[method-assign]
-    settings = CapacitySettings(target_id="kind-local", spec_file=_spec_file(tmp_path))
+    settings = CapacitySettings(target_id="kind-local", spec_file=spec_file(tmp_path))
     assert run_scale(settings, deps) == 1
     assert api.current == 3  # the change is still live
 
@@ -176,26 +114,26 @@ def test_operational_preflight_failure_exits_1_not_2(
 ) -> None:
     # Exit 2 is a terminal "denied" verdict; an unreachable API server during
     # PREFLIGHT is transient and must map to 1 so automation retries.
-    deps, api = _scale_deps([100.0])
+    deps, api = scale_deps([100.0])
     api.read_error = RuntimeError("apiserver unreachable")
-    settings = CapacitySettings(target_id="kind-local", spec_file=_spec_file(tmp_path))
+    settings = CapacitySettings(target_id="kind-local", spec_file=spec_file(tmp_path))
     assert run_scale(settings, deps) == 1
     assert "replica count" in capsys.readouterr().out
 
 
 def test_unregistered_target_still_exits_2(tmp_path: Path) -> None:
-    deps, _ = _scale_deps([100.0])
-    spec = dict(_SPEC, target_id="ghost")
-    settings = CapacitySettings(target_id="ghost", spec_file=_spec_file(tmp_path, spec))
+    deps, _ = scale_deps([100.0])
+    spec = dict(SPEC, target_id="ghost")
+    settings = CapacitySettings(target_id="ghost", spec_file=spec_file(tmp_path, spec))
     assert run_scale(settings, deps) == 2
 
 
 def test_scale_dry_run_exits_0_with_zero_writes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    deps, api = _scale_deps([100.0])
+    deps, api = scale_deps([100.0])
     settings = CapacitySettings(
-        target_id="kind-local", spec_file=_spec_file(tmp_path), dry_run=True
+        target_id="kind-local", spec_file=spec_file(tmp_path), dry_run=True
     )
     assert run_scale(settings, deps) == 0
     assert api.current == 4
@@ -205,7 +143,7 @@ def test_scale_dry_run_exits_0_with_zero_writes(
 
 
 def test_malformed_spec_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    deps, _ = _scale_deps([100.0])
+    deps, _ = scale_deps([100.0])
     path = tmp_path / "bad.json"
     path.write_text("{not json")
     settings = CapacitySettings(target_id="kind-local", spec_file=path)
@@ -216,8 +154,8 @@ def test_malformed_spec_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[st
 def test_spec_target_mismatch_exits_1(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    deps, _ = _scale_deps([100.0])
-    settings = CapacitySettings(target_id="other-cluster", spec_file=_spec_file(tmp_path))
+    deps, _ = scale_deps([100.0])
+    settings = CapacitySettings(target_id="other-cluster", spec_file=spec_file(tmp_path))
     assert run_scale(settings, deps) == 1
     assert "other-cluster" in capsys.readouterr().err
 
@@ -425,7 +363,7 @@ def test_example_capacity_spec_is_valid() -> None:
     spec = CapacitySpec.model_validate_json(path.read_text())
     assert spec.target_id == "kind-local"
     assert spec.namespace == "boutique"
-    assert spec.workload == _REF
+    assert spec.workload == REF
     # The example must sit inside every policy cap.
     assert spec.ttl_seconds <= 3600
     assert spec.ttl_seconds > spec.baseline_seconds
