@@ -7,6 +7,7 @@ unchanged spine (registry -> policy engine -> permission gate -> server-side
 dry-run -> executor) and keeps a record of every run and its report.
 """
 
+from chaosagent.server.backend import AgentBackend, AgentConfig, DepsFactory, LiveDepsFactory
 from chaosagent.server.runs import (
     AbortableClock,
     QueueFullError,
@@ -24,6 +25,10 @@ from chaosagent.server.runs import (
 
 __all__ = [
     "AbortableClock",
+    "AgentBackend",
+    "AgentConfig",
+    "DepsFactory",
+    "LiveDepsFactory",
     "QueueFullError",
     "RunAborted",
     "RunBackend",
