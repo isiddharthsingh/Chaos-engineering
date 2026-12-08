@@ -212,3 +212,182 @@ def test_litmus_write_grant_ships_with_the_litmus_gate() -> None:
     assert litmus_rules, "experimenter Role lacks the litmuschaos.io grant"
     assert "chaosengines" in litmus_rules[0]["resources"]
     assert "create" in litmus_rules[0]["verbs"]
+
+
+_AGENT_CAP_POLICIES = [
+    "cap-replica-change.yaml",
+    "cap-hpa-bounds.yaml",
+    "load/cap-k6-parallelism.yaml",
+]
+
+
+@pytest.mark.parametrize("policy_file", _AGENT_CAP_POLICIES)
+def test_caps_bind_only_the_agent_identity(policy_file: str) -> None:
+    # Seen live: unscoped, cap-replica-change refused the cluster's own HPA
+    # (1 -> 2 replicas is +100%) for as long as a load test kept CPU above
+    # target. A cap on the agent must never bind the autoscaler, a human or a
+    # deploy pipeline — every rule matches the experimenter ServiceAccount only,
+    # which is the identity every chaosagent write impersonates.
+    from chaosagent.execute.kubernetes import EXPERIMENTER_USER
+
+    policy = next(d for d in _docs(KYVERNO_DIR / policy_file) if d.get("kind") == "ClusterPolicy")
+    # Subject matching needs the request's userInfo, which background scans lack.
+    assert policy["spec"]["background"] is False
+    for rule in policy["spec"]["rules"]:
+        for clause in rule["match"]["any"]:
+            subjects = clause.get("subjects")
+            assert subjects, f"{policy_file}: rule {rule['name']} binds every identity"
+            users = {
+                f"system:serviceaccount:{s['namespace']}:{s['name']}"
+                for s in subjects
+                if s.get("kind") == "ServiceAccount"
+            }
+            assert users == {EXPERIMENTER_USER}, (
+                f"{policy_file}: rule {rule['name']} must bind exactly the identity the "
+                f"executors impersonate ({EXPERIMENTER_USER}); found {subjects}"
+            )
+        assert "exclude" not in rule, f"{policy_file}: scope by subject, not by exclusion"
+
+
+def test_cap_identity_is_the_one_the_rolebinding_grants() -> None:
+    # The same ServiceAccount must be named in three places: the RoleBinding
+    # that grants the writes, the policies that cap them, and the executors'
+    # impersonation header. A rename in one would silently unbind the caps.
+    from chaosagent.execute.kubernetes import EXPERIMENTER_USER
+
+    bound = {
+        f"system:serviceaccount:{subject['namespace']}:{subject['name']}"
+        for _, doc in _all_manifests()
+        if doc.get("kind") == "RoleBinding" and "experimenter" in doc["metadata"]["name"]
+        for subject in doc.get("subjects", [])
+    }
+    assert bound == {EXPERIMENTER_USER}
+
+
+def test_replica_cap_reads_a_scale_to_zero_as_zero() -> None:
+    # A Scale (or Deployment) at 0 replicas omits spec.replicas. Live, the bare
+    # path made subtract() fail with "invalid operand" instead of producing a
+    # replica-cap denial; the new value must default to 0.
+    docs = _docs(KYVERNO_DIR / "cap-replica-change.yaml")
+    policy = next(d for d in docs if d.get("kind") == "ClusterPolicy")
+    rule = next(r for r in policy["spec"]["rules"] if r["name"] == "bound-replica-percentage")
+    key = " ".join(str(rule["validate"]["deny"]["conditions"]["any"][0]["key"]).split())
+    assert "to_number(to_string(request.object.spec.replicas || `0`))" in key
+    assert "request.object.spec.replicas || `0`" in " ".join(rule["validate"]["message"].split())
+
+
+def test_k6_parallelism_cap_matches_engine_config() -> None:
+    # Anti-drift: the admission twin of `load-cap` must deny above the engine's
+    # max_load_parallelism, and say so with the engine's rule id.
+    cap = load_policy_config().max_load_parallelism
+    policy = next(
+        d
+        for d in _docs(KYVERNO_DIR / "load" / "cap-k6-parallelism.yaml")
+        if d.get("kind") == "ClusterPolicy"
+    )
+    (rule,) = policy["spec"]["rules"]
+    assert "TestRun" in rule["match"]["any"][0]["resources"]["kinds"]
+    conditions = rule["validate"]["deny"]["conditions"]["any"]
+    match = [c for c in conditions if c.get("operator") == "GreaterThan" and c.get("value") == cap]
+    assert match, f"cap-k6-parallelism must deny GreaterThan {cap}; found {conditions}"
+    message = " ".join(rule["validate"]["message"].split())
+    assert "[load-cap]" in message and f"cap of {cap} runner pods" in message
+
+
+def test_spec_parallelism_bound_matches_engine_config() -> None:
+    # The same number is the upper bound on LoadTestSpec.parallelism, so a spec
+    # the engine would refuse for parallelism never validates in the first place.
+    from chaosagent.loadtest import LoadTestSpec
+
+    bound = next(
+        meta.le
+        for meta in LoadTestSpec.model_fields["parallelism"].metadata
+        if hasattr(meta, "le")
+    )
+    assert bound == load_policy_config().max_load_parallelism
+
+
+def test_k6_write_grant_ships_with_its_gates() -> None:
+    # Gate before grant: the experimenter may create TestRuns only under the
+    # namespace gate and the parallelism cap.
+    load_dir = KYVERNO_DIR / "load"
+    for gate in ("require-chaos-namespace-k6.yaml", "cap-k6-parallelism.yaml"):
+        policy = next(d for d in _docs(load_dir / gate) if d.get("kind") == "ClusterPolicy")
+        assert policy["spec"]["validationFailureAction"] == "Enforce"
+        assert "TestRun" in policy["spec"]["rules"][0]["match"]["any"][0]["resources"]["kinds"]
+    roles = [
+        doc
+        for _, doc in _all_manifests()
+        if doc.get("kind") == "Role" and "experimenter" in doc["metadata"]["name"]
+    ]
+    assert roles, "no experimenter Role found — test would pass vacuously"
+    k6_rules = [
+        rule for role in roles for rule in role.get("rules", []) if "k6.io" in rule["apiGroups"]
+    ]
+    assert k6_rules and "create" in k6_rules[0]["verbs"]
+
+
+def test_the_agent_cannot_write_configmaps() -> None:
+    # The k6 script lives in a ConfigMap an operator installs; if the agent
+    # could write ConfigMaps it could swap the script it is about to run.
+    for path, doc in _all_manifests():
+        if doc.get("kind") not in ("Role", "ClusterRole"):
+            continue
+        for rule in doc.get("rules", []):
+            if "configmaps" not in rule.get("resources", []):
+                continue
+            verbs = {verb.lower() for verb in rule.get("verbs", [])}
+            assert verbs <= {"get", "list", "watch"}, f"{path}: ConfigMap write grant {verbs}"
+
+
+def test_scenario_configmap_matches_the_packaged_script() -> None:
+    # The lifecycle refuses to run a script that differs from the one it ships,
+    # so the checked-in manifest must be byte-identical to the packaged file.
+    from chaosagent.loadtest import SCENARIO_CONFIGMAP, SCENARIO_FILE, scenario_script
+
+    (doc,) = _docs(CONFIG_DIR / "load" / "k6-scenario-configmap.yaml")
+    assert doc["kind"] == "ConfigMap"
+    assert doc["metadata"]["name"] == SCENARIO_CONFIGMAP
+    assert doc["data"] == {SCENARIO_FILE: scenario_script()}, (
+        "config/load/k6-scenario-configmap.yaml is stale; regenerate it with "
+        "`chaosagent loadtest-script --namespace boutique`"
+    )
+
+
+# -- the in-cluster agent's own identity ---------------------------------------------
+
+
+def test_impersonation_is_pinned_to_the_experimenter_serviceaccount() -> None:
+    # The pod runs read-only and acts as the experimenter by impersonation. That
+    # right must name exactly one ServiceAccount: an open `impersonate` (any
+    # ServiceAccount, or users/groups) would be cluster-admin by another route.
+    grants = []
+    for path, doc in _all_manifests():
+        if doc.get("kind") not in ("Role", "ClusterRole"):
+            continue
+        for rule in doc.get("rules", []):
+            if "impersonate" in rule.get("verbs", []) or "*" in rule.get("verbs", []):
+                grants.append((path, doc, rule))
+    assert len(grants) == 1, "exactly one impersonation grant is expected"
+    path, role, rule = grants[0]
+    assert role["kind"] == "Role", f"{path}: impersonation must be namespaced"
+    assert role["metadata"]["namespace"] == "chaos-agent-system"
+    assert rule == {
+        "apiGroups": [""],
+        "resources": ["serviceaccounts"],
+        "resourceNames": ["agent-experimenter"],
+        "verbs": ["impersonate"],
+    }
+
+
+def test_only_the_agent_pod_identity_may_impersonate() -> None:
+    docs = _docs(RBAC_DIR / "03-agent-runtime.yaml")
+    binding = next(doc for doc in docs if doc["kind"] == "RoleBinding")
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "chaos-agent-runtime",
+    }
+    assert binding["subjects"] == [
+        {"kind": "ServiceAccount", "name": "agent-observer", "namespace": "chaos-agent-system"}
+    ]
