@@ -8,6 +8,8 @@ dry-run -> executor) and keeps a record of every run and its report.
 """
 
 from chaosagent.server.backend import AgentBackend, AgentConfig, DepsFactory, LiveDepsFactory
+from chaosagent.server.client import AgentClient, AgentClientError
+from chaosagent.server.http import AgentApi, Response, make_server
 from chaosagent.server.runs import (
     AbortableClock,
     QueueFullError,
@@ -25,11 +27,15 @@ from chaosagent.server.runs import (
 
 __all__ = [
     "AbortableClock",
+    "AgentApi",
     "AgentBackend",
+    "AgentClient",
+    "AgentClientError",
     "AgentConfig",
     "DepsFactory",
     "LiveDepsFactory",
     "QueueFullError",
+    "Response",
     "RunAborted",
     "RunBackend",
     "RunJournal",
@@ -40,4 +46,5 @@ __all__ = [
     "RunRecord",
     "RunStatus",
     "ValidatedSpec",
+    "make_server",
 ]
