@@ -46,11 +46,24 @@ def test_testrun_composes_full_cr() -> None:
 
 
 def test_testrun_is_self_bounding_like_a_fault_cr() -> None:
-    # --duration overrides the script and cleanup reaps the runner jobs, so an
-    # orphaned TestRun (agent died after apply) still stops by itself.
+    # --duration overrides the script, so an orphaned TestRun (agent died after
+    # apply) still stops generating load by itself.
     cr = compose_testrun(_load(duration_seconds=120), namespace="boutique")
     assert cr["spec"]["arguments"] == "--duration 120s"
-    assert cr["spec"]["cleanup"] == "post"
+
+
+def test_testrun_outlives_its_run_so_its_outcome_can_be_read() -> None:
+    # `cleanup: post` deletes the TestRun when it finishes OR errors; seen live,
+    # that made a load that never started indistinguishable from one that ran.
+    assert "cleanup" not in compose_testrun(_load(), namespace="boutique")["spec"]
+
+
+def test_runner_image_override_applies_to_runner_and_initializer() -> None:
+    cr = compose_testrun(_load(), namespace="boutique", runner_image="mirror.local/k6:2.4.0")
+    assert cr["spec"]["runner"] == {"image": "mirror.local/k6:2.4.0"}
+    assert cr["spec"]["initializer"] == {"image": "mirror.local/k6:2.4.0"}
+    default = compose_testrun(_load(), namespace="boutique")
+    assert "runner" not in default["spec"] and "initializer" not in default["spec"]
 
 
 def test_script_file_and_parallelism_are_configurable() -> None:

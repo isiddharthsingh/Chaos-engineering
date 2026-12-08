@@ -59,13 +59,37 @@ def compose_testrun(
     *,
     namespace: str,
     name: str | None = None,
+    runner_image: str | None = None,
 ) -> dict[str, Any]:
     """Compose a k6-operator ``TestRun`` referencing the pre-existing script.
 
-    ``--duration`` and ``cleanup: post`` make the load self-bounding like every
-    fault CR: even if the agent dies after apply, k6 stops at duration_seconds
-    and the operator tears its runner jobs down.
+    ``--duration`` makes the load self-bounding like every fault CR: even if
+    the agent dies after apply, k6 stops at duration_seconds.
+
+    There is deliberately no ``cleanup: post``. With it the operator deletes
+    the TestRun the moment it finishes *or errors*, so nothing can tell "the
+    load ran" from "the load never started" — seen live, an experiment whose k6
+    image never pulled was reported as verified under load. The lifecycle
+    deletes the TestRun itself on every path, and an ended TestRun is not
+    counted as a running experiment.
+
+    ``runner_image`` overrides the k6 image for the runner and the initializer
+    (mirrored or air-gapped registries); the operator's default is used when
+    it is None.
     """
+    spec: dict[str, Any] = {
+        "parallelism": load.parallelism,
+        "arguments": f"--duration {load.duration_seconds}s",
+        "script": {
+            "configMap": {
+                "name": load.script_configmap,
+                "file": load.script_file,
+            }
+        },
+    }
+    if runner_image:
+        spec["runner"] = {"image": runner_image}
+        spec["initializer"] = {"image": runner_image}
     return {
         "apiVersion": K6_API_VERSION,
         "kind": "TestRun",
@@ -74,15 +98,5 @@ def compose_testrun(
             "namespace": namespace,
             "labels": {MANAGED_BY_LABEL: MANAGED_BY_VALUE},
         },
-        "spec": {
-            "parallelism": load.parallelism,
-            "arguments": f"--duration {load.duration_seconds}s",
-            "cleanup": "post",
-            "script": {
-                "configMap": {
-                    "name": load.script_configmap,
-                    "file": load.script_file,
-                }
-            },
-        },
+        "spec": spec,
     }
