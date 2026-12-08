@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from chaosagent.capacity.spec import WorkloadRef
+from chaosagent.execute.kubeconfig import build_api_client
 from chaosagent.execute.kubernetes import _api_status
 from chaosagent.observe import ScalarSource
 
@@ -77,6 +78,14 @@ def cpu_avg_utilization_query(
     """Average CPU used vs requested over the lookback (a rate over the whole
     window IS the window average)."""
     return _cpu_ratio(namespace, workload, f"{lookback_minutes}m")
+
+
+def cpu_recent_utilization_query(
+    namespace: str, workload: WorkloadRef, *, window_seconds: int = 60
+) -> str:
+    """CPU used vs requested over the last ``window_seconds`` — the "right now"
+    reading a load test samples on every tick."""
+    return _cpu_ratio(namespace, workload, f"{window_seconds}s")
 
 
 def cpu_p95_utilization_query(
@@ -163,14 +172,10 @@ def read_live_vpa_recommendations(
     concern, like the namespace-label probe). Returns () without the
     ``kubernetes`` extra — the VPA signal is advisory."""
     try:
-        from kubernetes import client, config
+        from kubernetes import client
     except ImportError:
         return ()
-    configuration = client.Configuration()
-    config.load_kube_config(
-        config_file=kubeconfig, context=context, client_configuration=configuration
-    )
-    api = client.CustomObjectsApi(client.ApiClient(configuration))
+    api = client.CustomObjectsApi(build_api_client(kubeconfig=kubeconfig, context=context))
     return read_vpa_recommendations(api, namespace, workload)
 
 

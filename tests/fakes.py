@@ -115,6 +115,36 @@ class FakeExecutor:
         self.deleted.append(applied)
 
 
+class FakeLoadExecutor(FakeExecutor):
+    """FakeExecutor that also reports the k6 TestRun stage from a script; the
+    last entry repeats once the script is exhausted. An Exception entry is
+    raised. A deleted TestRun reports None, like the real executor."""
+
+    def __init__(
+        self,
+        journal: Journal | None = None,
+        *,
+        stages: list[str | None | Exception] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(journal, **kwargs)
+        self._stages: list[str | None | Exception] = list(stages or ["started"])
+        self._stage_cursor = 0
+        self.stage_reads = 0
+
+    def stage(self, applied: AppliedExperiment) -> str | None:
+        self.stage_reads += 1
+        if applied in self.deleted:
+            return None
+        index = min(self._stage_cursor, len(self._stages) - 1)
+        self._stage_cursor += 1
+        value = self._stages[index]
+        if isinstance(value, BaseException):
+            raise value
+        self.journal.append(f"stage:{value}")
+        return value
+
+
 class FakeScaleApi:
     """ScaleApiProtocol stand-in with a scripted replica count; a real (non-dry-
     run) patch updates it. Failures are scripted via ``patch_error``/``read_error``."""
@@ -202,6 +232,16 @@ class FakeCustomObjectsApi:
             raise FakeApiException(404, reason="Not Found")
         del self._objects[(namespace, plural, name)]
         return {}
+
+    def get_namespaced_custom_object(
+        self, group: str, version: str, namespace: str, plural: str, name: str
+    ) -> dict[str, Any]:
+        self.calls.append(("get", namespace, plural, name))
+        self.groups.append(group)
+        self._check_crd(plural)
+        if (namespace, plural, name) not in self._objects:
+            raise FakeApiException(404, reason="Not Found")
+        return self._objects[(namespace, plural, name)]
 
     def list_namespaced_custom_object(
         self,
