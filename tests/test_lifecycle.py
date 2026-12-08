@@ -7,77 +7,17 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from chaosagent.agents.permission import PermissionGate, RunMode
-from chaosagent.domain.enums import EnvironmentTier, TargetKind
-from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.experiment import (
     ExperimentRun,
-    ExperimentSpec,
     ExperimentState,
-    LifecycleDeps,
     run_lifecycle,
 )
 from chaosagent.observe import PrometheusError
-from chaosagent.policy import PolicyEngine
-from chaosagent.registry import TargetRegistry
 from fakes import FakeClock, FakeExecutor, ScriptedPrometheus
-
-_QUERY = "replicas_available"
-
-
-def _spec(**overrides: object) -> ExperimentSpec:
-    base: dict[str, object] = {
-        "title": "cartservice survives a one-third pod kill",
-        "target_id": "kind-local",
-        "namespace": "boutique",
-        "fault": {
-            "fault_type": "pod_kill",
-            "selector": {"app": "cartservice"},
-            "ratio": 0.34,
-            "duration_seconds": 60,
-        },
-        "hypotheses": [
-            {"name": "replicas", "query": _QUERY, "comparator": ">=", "threshold": 1.0}
-        ],
-        "ttl_seconds": 300,
-        "observe_interval_seconds": 5.0,
-        "baseline_seconds": 10,
-        "recovery_seconds": 10,
-    }
-    base.update(overrides)
-    return ExperimentSpec.model_validate(base)
-
-
-def _deps(
-    metrics: ScriptedPrometheus,
-    *,
-    clock: FakeClock | None = None,
-    executor: FakeExecutor | None = None,
-    chaos_enabled: bool = True,
-    concurrent: int = 0,
-) -> LifecycleDeps:
-    clock = clock or FakeClock()
-    registry = TargetRegistry()
-    registry.register(
-        Target(
-            id="kind-local",
-            name="Local kind rig",
-            kind=TargetKind.KUBERNETES,
-            environment=EnvironmentTier.DEV,
-            allowed_namespaces=["boutique"],
-            credential=CredentialRef(service_account="agent-experimenter"),
-        )
-    )
-    return LifecycleDeps(
-        registry=registry,
-        engine=PolicyEngine(),
-        gate=PermissionGate(mode=RunMode.EXPERIMENT, clock=clock),
-        executor=executor or FakeExecutor(clock=clock),
-        metrics=metrics,
-        clock=clock,
-        namespace_chaos_enabled=lambda ns: chaos_enabled,
-        concurrent_experiments=lambda ns: concurrent,
-    )
+from lifecycle_rig import LOAD as _LOAD
+from lifecycle_rig import QUERY as _QUERY
+from lifecycle_rig import experiment_deps as _deps
+from lifecycle_rig import experiment_spec as _spec
 
 
 def _states(run: ExperimentRun) -> list[ExperimentState]:
@@ -247,7 +187,6 @@ def test_network_latency_runs_end_to_end() -> None:
     assert run.cr_name == executor.applied[0].name
 
 
-_LOAD = {"script_configmap": "checkout-load", "duration_seconds": 60, "ttl_seconds": 300}
 
 
 def test_load_rides_the_fault_and_rolls_back_with_it() -> None:

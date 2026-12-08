@@ -31,12 +31,8 @@ from chaosagent.execute import (
     read_configmap_exists,
     read_namespace_chaos_enabled,
 )
-from chaosagent.experiment.lifecycle import (
-    ExperimentRun,
-    ExperimentState,
-    LifecycleDeps,
-    run_lifecycle,
-)
+from chaosagent.experiment.lifecycle import run_lifecycle
+from chaosagent.experiment.run import ExperimentRun, ExperimentState, LifecycleDeps
 from chaosagent.experiment.spec import ExperimentSpec
 from chaosagent.observe import PrometheusClient, make_incident_probe
 from chaosagent.policy import PolicyEngine
@@ -185,6 +181,11 @@ def build_live_deps(settings: RunSettings, registry: TargetRegistry) -> Lifecycl
         concurrent_experiments=executor.count_running,
         incident_active=make_incident_probe(metrics),
         configmap_exists=_configmap_exists,
+        injection_status=executor.injection_status,
+        still_exists=executor.exists,
+        # Environment only (no flag): `run` and `suite` share this builder, and
+        # a mirrored image is a property of the cluster, not of one experiment.
+        k6_image=os.environ.get("CHAOSAGENT_K6_IMAGE"),
     )
 
 

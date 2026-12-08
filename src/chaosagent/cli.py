@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 
@@ -246,9 +247,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _terminate(signum: int, frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return int(args.func(args))
+    # SIGTERM (a CI job cancelled, a pod evicted) must unwind the stack the way
+    # Ctrl-C does, so a lifecycle with a fault or load applied tears it down
+    # instead of dying with it in place. `serve` installs its own handler.
+    try:
+        previous = signal.signal(signal.SIGTERM, _terminate)
+    except ValueError:  # not the main thread: the embedding program owns signals
+        return int(args.func(args))
+    try:
+        return int(args.func(args))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

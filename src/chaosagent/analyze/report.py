@@ -26,7 +26,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from chaosagent.experiment.lifecycle import ExperimentRun, ExperimentState, StateTransition
+from chaosagent.experiment.run import ExperimentRun, ExperimentState, StateTransition
 from chaosagent.observe.hypothesis import HypothesisResult
 
 _ABORT_SCORE_CAP = 30.0
@@ -137,6 +137,9 @@ class ExperimentReport(BaseModel):
     #: Set when a teardown delete could not be confirmed — the CR may still
     #: exist even though the run completed. Never silently swallowed.
     rollback_error: str | None
+    #: True when the fault (or the load) never took effect: the samples below
+    #: describe an undisturbed system and the score is not a measurement.
+    inconclusive: bool = False
     resilience_score: float
     hypotheses: tuple[HypothesisVerdict, ...]
     suggestions: tuple[Suggestion, ...]
@@ -206,7 +209,7 @@ def _verdict(run: ExperimentRun, name: str, weights: ProbeWeights) -> Hypothesis
 
 
 def _suggest(run: ExperimentRun, verdicts: tuple[HypothesisVerdict, ...]) -> tuple[Suggestion, ...]:
-    if run.injected_at is None:
+    if run.injected_at is None or run.no_effect_reason is not None:
         return ()  # the fault never ran; prescribing fixes would be noise
     suggestions: list[Suggestion] = []
     pod_fault = run.spec.fault.fault_type.value in _POD_FAULT_ACTIONS
@@ -262,6 +265,11 @@ def build_report(run: ExperimentRun, *, weights: ProbeWeights | None = None) -> 
     score = min(verdict.score for verdict in verdicts)
     if run.aborted:
         score = min(score, _ABORT_SCORE_CAP)
+    inconclusive = run.no_effect_reason is not None
+    if inconclusive:
+        # Samples of a system nothing was done to are not evidence of
+        # resilience; never let them read as a passing score.
+        score = 0.0
     time_to_abort = None
     if run.aborted_at is not None and run.breach_detected_at is not None:
         time_to_abort = run.aborted_at - run.breach_detected_at
@@ -276,6 +284,7 @@ def build_report(run: ExperimentRun, *, weights: ProbeWeights | None = None) -> 
         time_to_abort_seconds=time_to_abort,
         failure_reason=run.failure_reason,
         rollback_error=run.rollback_error,
+        inconclusive=inconclusive,
         resilience_score=score,
         hypotheses=verdicts,
         suggestions=_suggest(run, verdicts),
@@ -290,7 +299,9 @@ def render_text(report: ExperimentReport) -> str:
         f"run        : {report.run_id}  target={report.target_id}  ns={report.namespace}",
         f"state      : {report.state.value.upper()}"
         + (" (ABORTED)" if report.aborted else ""),
-        f"resilience : {report.resilience_score:.1f}/100",
+        "resilience : not measured (nothing was injected)"
+        if report.inconclusive
+        else f"resilience : {report.resilience_score:.1f}/100",
     ]
     if report.aborted:
         lines.append(f"abort      : {report.abort_reason}")
@@ -308,6 +319,13 @@ def render_text(report: ExperimentReport) -> str:
             0,
         ):
             lines.append(f"  - {verdict.name}: not exercised (no samples taken)")
+            continue
+        if report.inconclusive:
+            lines.append(
+                f"  - {verdict.name}: baseline {verdict.baseline.satisfied}/"
+                f"{verdict.baseline.samples}, undisturbed {verdict.during.satisfied}/"
+                f"{verdict.during.samples} -> not scored"
+            )
             continue
         lines.append(
             f"  - {verdict.name}: baseline {verdict.baseline.satisfied}/{verdict.baseline.samples}"

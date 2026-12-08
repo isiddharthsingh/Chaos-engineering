@@ -23,7 +23,8 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from chaosagent.analyze import ExperimentReport, build_report, render_text
-from chaosagent.experiment.lifecycle import ExperimentRun, LifecycleDeps, run_lifecycle
+from chaosagent.experiment.lifecycle import run_lifecycle
+from chaosagent.experiment.run import ExperimentRun, LifecycleDeps
 from chaosagent.experiment.runner import (
     RunnerDeps,
     RunSettings,
