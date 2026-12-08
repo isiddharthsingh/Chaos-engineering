@@ -61,6 +61,24 @@ class HpaBoundsChange(BaseModel):
     max_replicas: ReplicaChange
 
 
+class LoadShape(BaseModel):
+    """The size of a load a ``apply_load`` action wants to generate.
+
+    Engine-agnostic, like :class:`FaultSpec`: the policy engine caps these
+    numbers without knowing anything about k6. It is derived from the typed
+    load profile by the lifecycle, never supplied by an LLM directly.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The most simulated users the load reaches at any point.
+    peak_users: int = Field(ge=1)
+    #: How long load is generated end to end (ramps and holds included).
+    duration_seconds: int = Field(gt=0)
+    #: How many load-generator pods share the work.
+    parallelism: int = Field(default=1, ge=1)
+
+
 class NetworkFault(BaseModel):
     """Parameters for the network fault family (Chaos Mesh ``NetworkChaos``)."""
 
@@ -229,6 +247,9 @@ class ProposedAction(BaseModel):
     hpa_bounds: HpaBoundsChange | None = None
     #: Present for fault injection.
     fault: FaultSpec | None = None
+    #: Present for load application (``apply_load``); the engine's ``load-cap``
+    #: rule refuses a load action that does not declare its shape.
+    load: LoadShape | None = None
     #: Bounded lifetime for the whole action; None means "no TTL declared".
     ttl_seconds: int | None = Field(default=None, gt=0)
     #: True if an alert/incident is currently firing for this target.
