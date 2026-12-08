@@ -1,0 +1,26 @@
+{
+  "title": "how many shoppers can the frontend hold before it has to scale",
+  "target_id": "kind-local",
+  "namespace": "boutique",
+  "workload": {"kind": "deployment", "name": "frontend"},
+  "journey": {
+    "requests": [
+      {"name": "home", "url": "http://frontend/"},
+      {"name": "product", "url": "http://frontend/product/OLJCESPC7Z"}
+    ],
+    "think_time_seconds": 1.0
+  },
+  "profile": {
+    "staircase": {
+      "start_users": 5,
+      "step_users": 5,
+      "max_users": 30,
+      "hold_seconds": 45,
+      "ramp_seconds": 10
+    }
+  },
+  "slo": {"p95_ms": 1500, "max_error_rate": 0.05},
+  "ttl_seconds": 900,
+  "baseline_seconds": 0,
+  "recovery_seconds": 30
+}
