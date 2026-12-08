@@ -1,4 +1,4 @@
-# Roadmap — Phases 1–3 (all complete) and what is next
+# Roadmap — Phases 1–3, load tests and the in-cluster agent (all complete), and what is next
 
 The build plan for Phases 1–3, mapped to the existing code so a fresh session
 can start immediately. Phase 0 (foundations + guardrail spine) is complete; see
@@ -169,9 +169,111 @@ the same caps that admitted it.
 
 ---
 
+## Load tests and the in-cluster agent — ✅ complete
+
+**Goal:** install a small agent in a cluster and ask it capacity questions —
+"how many users can this hold before it has to scale?" — as well as chaos
+experiments and replica changes.
+
+### Components
+
+| Component | Where |
+|---|---|
+| `LoadTestSpec` (journey, profile, SLO), in-namespace URL confinement | `src/chaosagent/loadtest/spec.py` |
+| The fixed k6 scenario and its ConfigMap | `src/chaosagent/loadtest/scenario.js`, `scenario.py`, `config/load/` |
+| Ramp lifecycle: PREFLIGHT → BASELINE → START → RAMP → VERIFY/ABORT → TEARDOWN | `src/chaosagent/loadtest/lifecycle.py`, `ramp.py`, `run.py` |
+| Capacity answer, per-step table, scale events, advisory fixes | `src/chaosagent/loadtest/report.py`, `render.py` |
+| `apply_load` action, `load-cap` rule, admission twins | `src/chaosagent/policy/engine.py`, `config/policies/kyverno/load/` |
+| Run queue, journal, abortable clock | `src/chaosagent/server/runs.py` |
+| Backend (spec → lifecycle), HTTP API, `serve`, `agent` client | `src/chaosagent/server/` |
+| Image and Helm chart; impersonation pinned to one ServiceAccount | `Dockerfile`, `deploy/helm/chaosagent/`, `config/rbac/03-agent-runtime.yaml` |
+| Planner for load tests and replica changes; `plan`, `--intent` | `src/chaosagent/agents/planner.py`, `intent.py` |
+
+### Verified on the rig — 2026-12-08
+
+Through the Helm-installed agent on kind, against Online Boutique:
+
+- **Load test:** `frontend` behind an HPA (1–4 replicas, 50% CPU) — "4 users
+  ran on 1 replica before any scaling; the workload scaled up at about 8 users
+  (1 → 2 replicas); with autoscaling it held 24 users", three scale events
+  placed on the timeline, `raise-hpa-max` suggested. A second run in 5-user
+  steps agreed: 5 users before any scaling, scale-up at about 10, 30 held.
+- **A blind autoscaler:** with metrics-server stopped the HPA could not read
+  CPU. The report showed `HPA 1..4, not active`, said the autoscaler "could
+  not act" rather than "did not scale", and suggested `fix-hpa-metrics`.
+- **Two runner pods:** a 20-user-step staircase with `parallelism: 2` stopped
+  on the SLO at 40 users with both runners alive ("held 20 users on 1 replica
+  and broke at about 40").
+- **Experiment:** a one-third pod kill on `cartservice` held its steady state,
+  100/100.
+- **Guardrails:** an out-of-scope namespace and a +200% replica change were
+  denied at PREFLIGHT (exit 2); an 11-runner load test was refused as an
+  invalid spec (HTTP 400).
+- **Stopping:** an abort mid-ramp removed the `TestRun`; deleting the agent's
+  pod mid-test removed it before the pod exited; a `SIGKILL` mid-test was
+  swept by the restarted container and the run recorded as `interrupted`. An
+  unplanned one too: the host under the cluster restarted while a run was in
+  progress, and when the node came back the agent started cleanly, found
+  nothing left applied, and recorded the run as `interrupted`.
+- **Planner:** a plain-English question produced a valid, in-scope
+  `LoadTestSpec` (it found the Service, port and real paths on its own) that
+  passed the policy engine and the server-side dry-run, and ran. "Run
+  cartservice with one replica fewer and make sure it stays available"
+  produced a 3 → 2 change with two availability hypotheses; the agent
+  pre-flighted it, applied it, watched it settle and kept it.
+
+Defects the pass caught and fixed: a fault that was admitted but never injected
+was scored as if it had run (now "never took effect", resilience "not
+measured"); Ctrl-C or `SIGTERM` could leave a fault, load or unverified scale
+in place (every lifecycle now tears down on interrupt); an unpullable k6 image
+looked like a healthy run.
+
+Four more, all in what a load test reports, from one run with two runner pods
+that claimed "held 60 users" while 30 were running:
+
+- k6 counts a threshold's warm-up from the start of the test, so only the
+  first step had one. Two seconds into the second step one runner aborted on a
+  handful of slow requests. Each step's threshold now waits for that step's
+  own start plus the warm-up.
+- The operator reports `started` until every runner is done, so the lost
+  runner was invisible and the test went on attributing the full planned load
+  to the survivor. The lifecycle now counts exited runner pods on every tick
+  and stops on the first.
+- A step that ran to its end over the SLO counted as held. A level is now held
+  only if its whole step met the SLO, the test stops at the first step that
+  did not, and the table marks it `over SLO`.
+- An HPA that could not read its metric was reported as one that chose not to
+  scale (see "a blind autoscaler" above).
+
+A review of the whole change then found thirteen more, fixed with tests and
+re-run on the rig. The ones that could have produced a wrong answer or a stuck
+agent:
+
+- A crashed load generator read as the workload's limit. A runner pod's exit
+  code now decides: 99 is k6 stopping on a threshold; anything else (killed
+  for memory, a script error, a `TestRun` deleted from outside) fails the run
+  with no capacity figure.
+- A spec could ask for a billion-step staircase and exhaust the agent's memory
+  being counted, or for more runner pods than users. Both are refused when the
+  spec is read.
+- With TLS on, one client that connected and said nothing blocked the API and
+  the kubelet's probes. The handshake now runs per connection, under a timeout.
+- Run records claimed cleanups that had not happened: an abort whose delete
+  failed, a restart whose sweep failed, an interrupted replica change. Each
+  now says what is actually known.
+- A full data directory killed the run worker; a single dropped poll failed
+  `agent submit`; an unwritable `--output` path threw away a finished plan.
+
+Not verified here: network faults (the sandbox kernel has no `sch_netem`), and
+the `kind-up.sh` additions for metrics-server and the remote-write receiver,
+which could not be exercised where the Helm repositories are unreachable.
+
+---
+
 ## Next
 
-Phases 0–3 are complete. Two items remain open, in this order:
+Phases 0–3, load tests and the in-cluster agent are complete. Two items remain
+open, in this order:
 
 1. **Phase 2 cloud parity** — the same agents against a real EKS staging
    cluster (`examples/target-eks-staging.json`, IRSA on the experimenter SA).
