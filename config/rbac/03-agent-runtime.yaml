@@ -1,0 +1,45 @@
+# The in-cluster agent's own identity: read-only, plus the right to act as the
+# experimenter — and as nobody else.
+#
+# `chaosagent serve` runs in a pod as the agent-observer ServiceAccount. Every
+# write it makes impersonates agent-experimenter, exactly as the CLI does from
+# an operator's machine, so one set of namespaced Roles and one set of Kyverno
+# gates bounds both. This Role is the whole of that bridge:
+#
+#   * it is a namespaced Role, so it can only name ServiceAccounts in
+#     chaos-agent-system;
+#   * resourceNames pins it to agent-experimenter — not "any ServiceAccount",
+#     and never users or groups (no cluster-admin by impersonation);
+#   * what the experimenter may then do is still decided by the RoleBindings in
+#     chaos-enabled namespaces (02-experimenter-role.yaml) and by admission.
+#
+# Without this Role the pod can observe but every write is refused by the API
+# server, which is the safe failure.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: chaos-agent-runtime
+  namespace: chaos-agent-system
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    resourceNames: ["agent-experimenter"]
+    verbs: ["impersonate"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: chaos-agent-runtime
+  namespace: chaos-agent-system
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: chaos-agent-runtime
+subjects:
+  - kind: ServiceAccount
+    name: agent-observer
+    namespace: chaos-agent-system
