@@ -6,7 +6,8 @@
 drives one replica change through the capacity lifecycle (verify or
 auto-revert); `loadtest` ramps simulated users against a workload to find how
 many it holds before it scales or breaks; `plan` turns a plain-English request
-into a spec for any of those without running it.
+into a spec for any of those without running it; `serve` runs all of that as
+an agent installed in the cluster, and `agent` submits tests to it.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from chaosagent.output import write_text_file
 from chaosagent.policy import PolicyEngine
 from chaosagent.registry import TargetNotFoundError, TargetRegistry
 from chaosagent.resolve import resolve_action
+from chaosagent.server.cli import add_agent_commands
 
 _DEFAULT_STORE = Path.home() / ".chaosagent" / "targets.json"
 
@@ -442,6 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument("--context", help="kubeconfig context")
     sweep.set_defaults(func=_cmd_sweep)
 
+    add_agent_commands(sub)
     return parser
 
 
