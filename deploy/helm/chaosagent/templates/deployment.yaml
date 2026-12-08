@@ -1,0 +1,132 @@
+{{- include "chaosagent.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chaosagent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "chaosagent.labels" . | nindent 4 }}
+spec:
+  # Exactly one: the agent runs one test at a time and the permission gate is a
+  # single in-process slot. Recreate so two agents never overlap on a rollout.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "chaosagent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "chaosagent.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: agent-observer
+      # Longer than the agent's own shutdown grace (45 s): on SIGTERM it aborts
+      # the run in progress and removes what it applied before exiting.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --listen=0.0.0.0:8080
+            - --token-file=/etc/chaosagent/auth/token
+          env:
+            - name: CHAOSAGENT_TARGET_ID
+              value: {{ .Values.target.id | quote }}
+            {{- with .Values.target.name }}
+            - name: CHAOSAGENT_TARGET_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CHAOSAGENT_ENVIRONMENT
+              value: {{ .Values.target.environment | quote }}
+            {{- with .Values.target.provider }}
+            - name: CHAOSAGENT_PROVIDER
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CHAOSAGENT_NAMESPACES
+              value: {{ join "," .Values.namespaces | quote }}
+            - name: CHAOSAGENT_PROMETHEUS_URL
+              value: {{ .Values.prometheus.url | quote }}
+            {{- with .Values.prometheus.remoteWriteUrl }}
+            - name: CHAOSAGENT_K6_REMOTE_WRITE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.k6.image }}
+            - name: CHAOSAGENT_K6_IMAGE
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CHAOSAGENT_DATA_DIR
+              value: /var/lib/chaosagent
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/chaosagent
+            - name: auth
+              mountPath: /etc/chaosagent/auth
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: chaosagent-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: auth
+          secret:
+            secretName: {{ include "chaosagent.tokenSecret" . }}
+            items:
+              - key: token
+                path: token
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

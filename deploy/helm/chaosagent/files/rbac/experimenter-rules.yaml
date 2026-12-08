@@ -1,0 +1,30 @@
+  # Create / inspect / clean up Chaos Mesh faults in THIS namespace only.
+  - apiGroups: ["chaos-mesh.org"]
+    resources: ["podchaos", "networkchaos", "stresschaos", "iochaos", "dnschaos",
+                "httpchaos", "timechaos", "schedules", "workflows"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # LitmusChaos faults, admission-gated by require-chaos-namespace-litmus
+  # (config/policies/kyverno/chaos/). The gate ships with this grant — apply the
+  # policy first, or a Litmus fault could land in a non-opted-in namespace.
+  - apiGroups: ["litmuschaos.io"]
+    resources: ["chaosengines"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # Capacity actions: adjust replicas via the scale subresource. No delete on
+  # workloads — the agent scales, it does not remove deployments.
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale", "statefulsets/scale"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  # k6 distributed load runs (Phase 2), scoped the same way.
+  - apiGroups: ["k6.io"]
+    resources: ["testruns"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # HPA bounds (Phase 3), admission-gated by cap-hpa-bounds
+  # (config/policies/kyverno/cap-hpa-bounds.yaml). The gate ships with this
+  # grant — apply the policy first, or a bound change could exceed the cap.
+  # No delete: the agent bounds autoscalers, it does not remove them.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "patch", "update"]

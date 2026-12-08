@@ -1,0 +1,118 @@
+# Kyverno ClusterPolicy — admission-side twin of the engine's `replica-cap` rule.
+# A single agent-driven scale must not move a workload's replicas by more than
+# max_replica_pct_change (0.5). Applies in namespaces the agent can write to
+# (labelled chaos-enabled=true); other namespaces are out of the agent's scope.
+#
+# Matches BOTH the scale subresource (the agent's scale executor and the
+# resources_scale MCP tool go through /scale) AND direct edits to the parent's
+# spec.replicas. On the scale subresource, request.object is a Scale whose
+# spec.replicas is the same JMESPath, so one rule covers both.
+#
+# SCOPED TO THE AGENT'S IDENTITY (`subjects`), which every chaosagent write
+# impersonates (execute.kubernetes.EXPERIMENTER_USER). Unscoped, this policy
+# denied the cluster's own HorizontalPodAutoscaler: seen live, a load test drove
+# the frontend past its CPU target and the HPA's 1 -> 2 scale-up (+100%) was
+# refused with FailedUpdateScale until the load went away. A guardrail on the
+# agent must not disable the autoscaling it is there to study.
+# tests/test_manifests.py::test_replica_caps_bind_only_the_agent_identity pins it.
+#
+# NOTE: every arithmetic operand is wrapped in to_number(to_string(...)), as in
+# cap-hpa-bounds.yaml: after each evaluated validate rule Kyverno (v1.13)
+# re-adds request.object with whole numbers as int64, which its subtract/divide
+# reject ("invalid operand"). This rule has only ever run first in a request, so
+# it never hit that; the coercion removes the dependence on rule order.
+#
+# NOTE: a Scale (or Deployment) at 0 replicas omits spec.replicas, so the new
+# value is read as `request.object.spec.replicas || 0`. Without the default a
+# scale to zero failed with "invalid operand" instead of a replica-cap denial.
+#
+# NOTE: keep the 0.5 threshold in sync with config/policies/engine.yaml.
+# tests/test_manifests.py::test_replica_cap_matches_engine_config fails the build
+# if this value drifts from the engine's max_replica_pct_change.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: cap-replica-change
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+  annotations:
+    policies.kyverno.io/description: >-
+      Cap replica changes on Deployments/StatefulSets at +/-50%. Mirrors
+      chaosagent.policy rule id 'replica-cap'.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: bound-replica-percentage
+      match:
+        any:
+          - resources:
+              kinds:
+                - Deployment
+                - StatefulSet
+                - Deployment/scale
+                - StatefulSet/scale
+              operations: ["UPDATE"]
+              namespaceSelector:
+                matchLabels:
+                  chaos-enabled: "true"
+            # The agent's write identity ONLY. This cap bounds what chaosagent
+            # may do; it must never bind the cluster's own controllers (the HPA
+            # goes through /scale too), a human operator or a deploy pipeline.
+            subjects:
+              - kind: ServiceAccount
+                name: agent-experimenter
+                namespace: chaos-agent-system
+      # Only evaluate the ratio when the workload was running (>0 replicas);
+      # scaling from zero is handled by the separate rule below.
+      preconditions:
+        all:
+          - key: "{{ request.oldObject.spec.replicas || `0` }}"
+            operator: GreaterThan
+            value: 0
+      validate:
+        message: >-
+          [replica-cap] replica change from {{ request.oldObject.spec.replicas }}
+          to {{ request.object.spec.replicas || `0` }} exceeds the +/-50% cap.
+        deny:
+          conditions:
+            any:
+              - key: >-
+                  {{ divide(abs(subtract(to_number(to_string(request.object.spec.replicas || `0`)),
+                  to_number(to_string(request.oldObject.spec.replicas)))),
+                  to_number(to_string(request.oldObject.spec.replicas))) }}
+                operator: GreaterThan
+                value: 0.5
+    - name: deny-unbounded-scale-from-zero
+      match:
+        any:
+          - resources:
+              kinds:
+                - Deployment
+                - StatefulSet
+                - Deployment/scale
+                - StatefulSet/scale
+              operations: ["UPDATE"]
+              namespaceSelector:
+                matchLabels:
+                  chaos-enabled: "true"
+            # The agent's write identity ONLY. This cap bounds what chaosagent
+            # may do; it must never bind the cluster's own controllers (the HPA
+            # goes through /scale too), a human operator or a deploy pipeline.
+            subjects:
+              - kind: ServiceAccount
+                name: agent-experimenter
+                namespace: chaos-agent-system
+      preconditions:
+        all:
+          - key: "{{ request.oldObject.spec.replicas || `0` }}"
+            operator: Equals
+            value: 0
+          - key: "{{ request.object.spec.replicas || `0` }}"
+            operator: GreaterThan
+            value: 0
+      validate:
+        message: >-
+          [replica-cap] scaling from 0 replicas is unbounded and refused; a human
+          must wake a scaled-to-zero workload.
+        deny: {}

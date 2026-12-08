@@ -1,0 +1,27 @@
+# Observer tier: strictly read-only, cluster-wide. The rules are
+# files/rbac/observer-rules.yaml, kept identical to
+# config/rbac/01-observer-clusterrole.yaml by tests/test_helm_chart.py.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: chaos-agent-observer
+  labels:
+    {{- include "chaosagent.labels" . | nindent 4 }}
+    chaosagent.dev/capability-tier: observer
+rules:
+{{ .Files.Get "files/rbac/observer-rules.yaml" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: chaos-agent-observer
+  labels:
+    {{- include "chaosagent.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: chaos-agent-observer
+subjects:
+  - kind: ServiceAccount
+    name: agent-observer
+    namespace: {{ .Release.Namespace }}

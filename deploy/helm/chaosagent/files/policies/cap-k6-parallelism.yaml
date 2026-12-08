@@ -1,0 +1,51 @@
+# Kyverno ClusterPolicy — admission-side twin of the engine's `load-cap` rule
+# for the one dimension the API server can see: how many k6 runner pods a
+# TestRun starts. (Users and duration live inside the scenario the agent hands
+# k6; the engine caps those before anything is applied, and LoadTestSpec bounds
+# parallelism a third time.)
+#
+# SCOPED TO THE AGENT'S IDENTITY (`subjects`), like cap-replica-change: this cap
+# bounds what chaosagent may start, not what a performance team running its own
+# k6 TestRuns may do.
+#
+# Lives next to require-chaos-namespace-k6 for the same reason: Kyverno rejects
+# a policy naming a kind whose CRD is absent — apply alongside k6-operator.
+#
+# NOTE: keep the 10 in sync with max_load_parallelism in
+# config/policies/engine.yaml. tests/test_manifests.py::
+# test_k6_parallelism_cap_matches_engine_config fails the build if it drifts.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: cap-k6-parallelism
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+  annotations:
+    policies.kyverno.io/description: >-
+      Cap the number of k6 runner pods an agent-created TestRun may start.
+      Mirrors chaosagent.policy rule id 'load-cap'.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: bound-runner-pods
+      match:
+        any:
+          - resources:
+              kinds:
+                - TestRun
+              operations: ["CREATE", "UPDATE"]
+            subjects:
+              - kind: ServiceAccount
+                name: agent-experimenter
+                namespace: chaos-agent-system
+      validate:
+        message: >-
+          [load-cap] TestRun parallelism {{ request.object.spec.parallelism || `1` }}
+          exceeds the cap of 10 runner pods.
+        deny:
+          conditions:
+            any:
+              - key: "{{ request.object.spec.parallelism || `1` }}"
+                operator: GreaterThan
+                value: 10

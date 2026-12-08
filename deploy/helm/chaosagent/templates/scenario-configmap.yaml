@@ -1,0 +1,17 @@
+# The one k6 script every load test runs, installed in each target namespace by
+# the chart — never by the agent, which holds no ConfigMap write grant. The
+# agent refuses to start a load test if what is installed differs from the
+# script its own version ships (files/scenario.js is that script, byte for byte).
+{{- range .Values.namespaces }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chaosagent-k6-scenario
+  namespace: {{ . }}
+  labels:
+    {{- include "chaosagent.labels" $ | nindent 4 }}
+data:
+  scenario.js: |
+{{ $.Files.Get "files/scenario.js" | indent 4 }}
+{{- end }}
