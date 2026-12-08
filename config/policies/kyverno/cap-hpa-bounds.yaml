@@ -1,7 +1,9 @@
 # Kyverno ClusterPolicy — admission cap for the SECOND capacity write family.
 # A single agent-driven change to an HPA's bounds must not move minReplicas or
 # maxReplicas by more than max_replica_pct_change (0.5). Applies in namespaces
-# the agent can write to (labelled chaos-enabled=true).
+# the agent can write to (labelled chaos-enabled=true), and — like
+# cap-replica-change — only to the agent's own write identity (`subjects`), so
+# a human or a deploy pipeline retuning an autoscaler is never refused.
 #
 # Ships BEFORE the experimenter's autoscaling RBAC grant (the Litmus lesson):
 # tests/test_manifests.py::test_hpa_write_grant_ships_with_the_hpa_bounds_gate
@@ -47,6 +49,13 @@ spec:
               namespaceSelector:
                 matchLabels:
                   chaos-enabled: "true"
+            # The agent's write identity ONLY. This cap bounds what chaosagent
+            # may do; it must never bind the cluster's own controllers (the HPA
+            # goes through /scale too), a human operator or a deploy pipeline.
+            subjects:
+              - kind: ServiceAccount
+                name: agent-experimenter
+                namespace: chaos-agent-system
       # minReplicas defaults to 1 when unset (autoscaling/v2).
       preconditions:
         all:
@@ -77,6 +86,13 @@ spec:
               namespaceSelector:
                 matchLabels:
                   chaos-enabled: "true"
+            # The agent's write identity ONLY. This cap bounds what chaosagent
+            # may do; it must never bind the cluster's own controllers (the HPA
+            # goes through /scale too), a human operator or a deploy pipeline.
+            subjects:
+              - kind: ServiceAccount
+                name: agent-experimenter
+                namespace: chaos-agent-system
       # maxReplicas is required and >= 1 by the API schema.
       preconditions:
         all:
