@@ -7,6 +7,8 @@ the cluster, metrics, and clock are faked.
 
 from __future__ import annotations
 
+import pytest
+
 from chaosagent.agents.permission import PermissionGate, RunMode
 from chaosagent.capacity import (
     CapacityDeps,
@@ -143,7 +145,7 @@ def test_revert_inadmissible_spec_fails_preflight() -> None:
     assert run.failed_from is CapacityState.PREFLIGHT
     assert run.preflight is not None
     assert "revert-admissible" in {v.rule for v in run.preflight.violations}
-    assert api.patches == []
+    assert api.current == 4 and not [patch for patch in api.patches if not patch[4]]
     assert deps.gate.active_binding() is None
 
 
@@ -283,4 +285,46 @@ def test_observation_failure_after_apply_reverts_and_fails() -> None:
     assert run.failure_reason is not None and "connection refused" in run.failure_reason
     assert api.current == 4  # reverted
     assert run.reverted_at is None  # an error, not a breach-triggered revert
+    assert deps.gate.active_binding() is None
+
+
+# -- an interrupt with a change applied but not verified -------------------------
+
+
+class _InterruptingPrometheus:
+    """Healthy for ``healthy_reads`` readings, then raises ``interrupt``."""
+
+    def __init__(self, healthy_reads: int, interrupt: type[BaseException]) -> None:
+        self._left = healthy_reads
+        self._interrupt = interrupt
+
+    def scalar(self, query: str) -> float | None:
+        if self._left <= 0:
+            raise self._interrupt
+        self._left -= 1
+        return 100.0
+
+
+def test_an_interrupt_during_the_settle_window_reverts_the_unverified_change() -> None:
+    # Ctrl-C, SIGTERM, or an operator abort through the in-cluster agent: a
+    # change that has not survived its settle window is never left in place.
+    for interrupt in (KeyboardInterrupt, SystemExit):
+        # Baseline takes three readings (t=0,5,10); the fourth is in OBSERVE.
+        metrics = _InterruptingPrometheus(4, interrupt)
+        deps, api = _deps(metrics)  # type: ignore[arg-type]
+
+        with pytest.raises(interrupt):
+            run_capacity_lifecycle(_spec(), deps)
+
+        assert api.current == 4, "the workload is back at its previous count"
+        assert deps.gate.active_binding() is None
+
+
+def test_an_interrupt_before_the_change_only_releases_the_write_slot() -> None:
+    deps, api = _deps(_InterruptingPrometheus(1, KeyboardInterrupt))  # type: ignore[arg-type]
+
+    with pytest.raises(KeyboardInterrupt):
+        run_capacity_lifecycle(_spec(), deps)
+
+    assert api.current == 4 and not [patch for patch in api.patches if not patch[4]]
     assert deps.gate.active_binding() is None

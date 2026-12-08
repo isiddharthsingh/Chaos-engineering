@@ -216,6 +216,36 @@ def run_capacity_lifecycle(
     if not decision.allowed:
         return _fail(run, clock, f"policy pre-flight denied: {decision.reason()}")
     binding = deps.gate.bind(action, decision)
+    live: list[AppliedScale] = []
+    try:
+        return _execute(spec, deps, run, binding, live, dry_run_only=dry_run_only)
+    except BaseException as exc:
+        # An interrupt (Ctrl-C, SIGTERM, an operator's abort) or a bug, with the
+        # write slot held and possibly a change applied but not yet verified.
+        # An unverified change is never kept: put the count back, release the
+        # slot, then let the interrupt through.
+        for applied in live:
+            _safe_revert(deps, applied, run)
+        deps.gate.unbind(binding)
+        if run.revert_error:
+            # The run record dies with this frame; whoever catches the
+            # interrupt must still be able to say the revert did not land.
+            exc.add_note(run.revert_error)
+        raise
+
+
+def _execute(
+    spec: CapacitySpec,
+    deps: CapacityDeps,
+    run: CapacityRun,
+    binding: ActionBinding,
+    live: list[AppliedScale],
+    *,
+    dry_run_only: bool,
+) -> CapacityRun:
+    """Dry-run through REPORT. ``live`` holds the applied change for exactly as
+    long as it is unverified, so the caller can revert it on an interrupt."""
+    clock = deps.clock
     try:
         deps.executor.dry_run(spec.workload, spec.namespace, spec.desired_replicas, binding)
     except ExecutionDenied as exc:
@@ -265,6 +295,7 @@ def run_capacity_lifecycle(
     except Exception as exc:
         deps.gate.unbind(binding)
         return _fail(run, clock, f"scale apply failed: {exc}")
+    live.append(applied)
     run.applied_at = applied.applied_at
 
     # -- OBSERVE: the steady state must survive the settle window ---------------
@@ -281,6 +312,7 @@ def run_capacity_lifecycle(
         # Blind with a fresh change applied is not a state we stay in: move
         # back to the recorded known-good count, then fail.
         _safe_revert(deps, applied, run)
+        live.clear()
         deps.gate.unbind(binding)
         return _fail(
             run,
@@ -295,12 +327,14 @@ def run_capacity_lifecycle(
         # breaching tick, before any sleep or bookkeeping. This path is
         # deterministic and beneath the LLM — the capacity abort.
         _safe_revert(deps, applied, run)
+        live.clear()
         run.breach_detected_at = outcome.breach.at
         run.reverted_at = clock.now()
         run.revert_reason = _describe_breach(spec, outcome.breach)
         _enter(run, CapacityState.REVERT, clock)
     else:
         # Success keeps the change — a verified right-size is the deliverable.
+        live.clear()
         _enter(run, CapacityState.VERIFY, clock)
 
     deps.gate.unbind(binding)
