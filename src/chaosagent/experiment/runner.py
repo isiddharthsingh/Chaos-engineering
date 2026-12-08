@@ -1,8 +1,8 @@
 """One command, one experiment: the engine behind ``chaosagent run``.
 
-Bridges the async edge (the optional LLM planner) to the sync core with a
-single ``asyncio.run()``, builds the live dependency set, drives the lifecycle,
-and maps the run record to exit codes:
+Takes the spec from a file or from the optional LLM planner
+(:mod:`chaosagent.agents.intent`), builds the live dependency set, drives the
+lifecycle, and maps the run record to exit codes:
 
     0  verified          2  policy/pre-flight denied
     3  auto-aborted      1  operational error
@@ -10,21 +10,23 @@ and maps the run record to exit codes:
 
 from __future__ import annotations
 
-import asyncio
 import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
 from pydantic import ValidationError
 
+from chaosagent.agents.intent import (
+    ExperimentPlanner,
+    PlanFailure,
+    plan_experiment,
+    plan_for_target,
+)
 from chaosagent.agents.permission import PermissionGate, RunMode
-from chaosagent.agents.planner import PlannerError
 from chaosagent.analyze import build_report, render_text
-from chaosagent.clock import SystemClock
+from chaosagent.clock import Clock, SystemClock
 from chaosagent.config import load_policy_config
-from chaosagent.domain.targets import Target
 from chaosagent.execute import (
     ChaosMeshExecutor,
     build_experimenter_api,
@@ -35,21 +37,14 @@ from chaosagent.experiment.lifecycle import run_lifecycle
 from chaosagent.experiment.run import ExperimentRun, ExperimentState, LifecycleDeps
 from chaosagent.experiment.spec import ExperimentSpec
 from chaosagent.observe import PrometheusClient, make_incident_probe
+from chaosagent.output import write_report
 from chaosagent.policy import PolicyEngine
-from chaosagent.registry import TargetNotFoundError, TargetRegistry
+from chaosagent.registry import TargetRegistry
 
 _DEFAULT_PROMETHEUS_URL = "http://localhost:9090"
 
-_SDK_HINT = (
-    "--intent needs the LLM planner; install the agent extra first: "
-    "uv sync --extra agent  (or: pip install 'chaosagent[agent]')"
-)
-
-
-class PlannerLike(Protocol):
-    """The slice of PlannerHarness the runner drives (fakeable in tests)."""
-
-    async def plan(self, intent: str, *, target: Target, namespace: str) -> ExperimentSpec: ...
+#: The slice of PlannerHarness the runner drives (fakeable in tests).
+PlannerLike = ExperimentPlanner
 
 
 @dataclass
@@ -70,7 +65,8 @@ class RunSettings:
     dry_run: bool = False
     output: Path | None = None
     policy: Path | None = None
-    model: str = "claude-opus-4-8"
+    #: Model for the --intent planner (None: CHAOSAGENT_MODEL, else the default).
+    model: str | None = None
 
 
 @dataclass
@@ -96,30 +92,22 @@ def _resolve_spec(
             _error(f"could not load spec {settings.spec_file}: {exc}")
             return 1
     assert settings.intent is not None
-    if settings.namespace is None:
-        _error("--intent requires --namespace (the planner is confined to one namespace)")
-        return 1
-    try:
-        target = registry.get(settings.target_id)
-    except TargetNotFoundError:
-        _error(f"target {settings.target_id!r} is not registered; cannot verify scope")
-        return 2
-    if planner is None:
-        try:
-            import claude_agent_sdk  # noqa: F401
-        except ImportError:
-            _error(_SDK_HINT)
-            return 1
-        from chaosagent.agents.planner import PlannerHarness
-
-        planner = PlannerHarness(model=settings.model)
-    try:
-        return asyncio.run(
-            planner.plan(settings.intent, target=target, namespace=settings.namespace)
-        )
-    except PlannerError as exc:
-        _error(f"planner failed: {exc}")
-        return 1
+    planned = plan_for_target(
+        plan_experiment,
+        settings.intent,
+        registry=registry,
+        target_id=settings.target_id,
+        namespace=settings.namespace,
+        model=settings.model,
+        policy=settings.policy,
+        planner=planner,
+    )
+    if isinstance(planned, PlanFailure):
+        _error(planned.reason)
+        return planned.exit_code
+    # The plan is the model's, so show it before anything is applied.
+    print(f"planned experiment:\n{planned.model_dump_json(indent=2, exclude_defaults=True)}")
+    return planned
 
 
 def _apply_overrides(spec: ExperimentSpec, settings: RunSettings) -> ExperimentSpec | int:
@@ -141,7 +129,9 @@ def _apply_overrides(spec: ExperimentSpec, settings: RunSettings) -> ExperimentS
         return 1
 
 
-def build_live_deps(settings: RunSettings, registry: TargetRegistry) -> LifecycleDeps | int:
+def build_live_deps(
+    settings: RunSettings, registry: TargetRegistry, *, clock: Clock | None = None
+) -> LifecycleDeps | int:
     try:
         api = build_experimenter_api(kubeconfig=settings.kubeconfig, context=settings.context)
     except ImportError:
@@ -150,7 +140,7 @@ def build_live_deps(settings: RunSettings, registry: TargetRegistry) -> Lifecycl
             "agent extra: uv sync --extra agent"
         )
         return 1
-    clock = SystemClock()
+    clock = clock or SystemClock()
     gate = PermissionGate(mode=RunMode.EXPERIMENT, clock=clock)
     executor = ChaosMeshExecutor(api, gate, clock=clock)
     prometheus_url = (
@@ -218,10 +208,13 @@ def _finish(run: ExperimentRun, settings: RunSettings) -> int:
         return 0
     report = build_report(run)
     print(render_text(report))
-    if settings.output is not None:
-        settings.output.write_text(report.model_dump_json(indent=2))
-        print(f"report written to {settings.output}")
-    return exit_code(run)
+    code = exit_code(run)
+    if settings.output is not None and not write_report(
+        settings.output, report.model_dump_json(indent=2)
+    ):
+        # The verdict stands; a clean run whose report was lost is still an error.
+        return code or 1
+    return code
 
 
 def run_experiment(settings: RunSettings, deps: RunnerDeps | None = None) -> int:

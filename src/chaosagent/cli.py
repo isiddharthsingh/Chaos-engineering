@@ -15,6 +15,7 @@ import signal
 import sys
 from pathlib import Path
 
+from chaosagent.agents.intent import MODEL_ENV
 from chaosagent.capacity.runner import CapacitySettings, run_recommend, run_scale
 from chaosagent.config import load_policy_config
 from chaosagent.domain.actions import ProposedAction
@@ -82,6 +83,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         output=args.output,
         policy=args.policy,
+        model=args.model,
     )
     return run_experiment(settings)
 
@@ -134,6 +136,16 @@ def _cmd_scale(args: argparse.Namespace) -> int:
     return run_scale(settings)
 
 
+def _add_intent_flags(parser: argparse.ArgumentParser, source: argparse._ArgumentGroup) -> None:
+    source.add_argument(
+        "--intent", help="plain-English request for the LLM planner (needs the agent extra)"
+    )
+    parser.add_argument("--namespace", help="namespace the --intent planner is confined to")
+    parser.add_argument(
+        "--model", help=f"model the --intent planner runs on (or {MODEL_ENV})"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="chaosagent", description=__doc__)
     parser.add_argument("--store", type=Path, default=_DEFAULT_STORE, help="target store path")
@@ -160,8 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--target", required=True, help="registered target id")
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("--spec", type=Path, help="path to an ExperimentSpec JSON document")
-    source.add_argument("--intent", help="natural-language intent (needs the agent extra)")
-    run.add_argument("--namespace", help="namespace for --intent planning")
+    _add_intent_flags(run, source)
     run.add_argument("--prom-url", help="Prometheus base URL (or CHAOSAGENT_PROMETHEUS_URL)")
     run.add_argument("--kubeconfig", help="kubeconfig path (default: standard discovery)")
     run.add_argument("--context", help="kubeconfig context")

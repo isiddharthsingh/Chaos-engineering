@@ -239,6 +239,10 @@ def test_intent_uses_the_planner_and_runs(
         ("test the cart service's resilience", "kind-local", "boutique")
     ]
     assert len(executor.applied) == 1
+    # The model's plan is shown before the report of what it led to.
+    out = capsys.readouterr().out
+    assert out.index("planned experiment:") < out.index("resilience :")
+    assert '"fault_type": "pod_kill"' in out
 
 
 def test_intent_requires_a_namespace(capsys: pytest.CaptureFixture[str]) -> None:
@@ -291,6 +295,21 @@ def test_cli_run_subcommand_builds_settings(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.dry_run is True
     assert settings.prometheus_url == "http://localhost:9999"
     assert settings.interval_seconds == 2.5
+
+
+def test_cli_run_passes_the_intent_and_model_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    import chaosagent.cli as cli
+
+    captured: list[RunSettings] = []
+    monkeypatch.setattr(cli, "run_experiment", lambda settings: captured.append(settings) or 0)
+    base = ["run", "--target", "kind-local", "--intent", "kill a cart pod"]
+    base += ["--namespace", "boutique"]
+    assert cli.main([*base, "--model", "some-model"]) == 0
+    assert cli.main(base) == 0
+    with_model, without = captured
+    assert (with_model.intent, with_model.namespace) == ("kill a cart pod", "boutique")
+    assert with_model.model == "some-model"
+    assert without.model is None  # resolved later: CHAOSAGENT_MODEL, else the default
 
 
 def test_cli_run_requires_spec_or_intent() -> None:
