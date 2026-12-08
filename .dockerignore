@@ -1,0 +1,17 @@
+# Only pyproject.toml, README.md, src/ and config/policies/engine.yaml are
+# copied into the image; keep everything else out of the build context.
+.git
+.venv
+.mypy_cache
+.pytest_cache
+.ruff_cache
+**/__pycache__
+dist
+build
+docs
+examples
+tests
+scripts
+deploy
+*.kubeconfig
+.env

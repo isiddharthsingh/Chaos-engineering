@@ -18,6 +18,11 @@ agent = [
     "claude-agent-sdk>=0.1.0",
     "kubernetes>=30.1",
 ]
+# What the in-cluster agent image installs: the Kubernetes client without the
+# LLM planner, so the installed agent stays small and holds no model credentials.
+cluster = [
+    "kubernetes>=30.1",
+]
 
 [dependency-groups]
 dev = [
