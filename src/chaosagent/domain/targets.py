@@ -11,6 +11,12 @@ from chaosagent.domain.enums import EnvironmentTier, TargetKind
 # \Z (not $) anchors the true end of string; $ would also match just before a
 # trailing newline, letting "payments\n" through as a valid DNS label.
 _SLUG_RE = re.compile(r"\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+_GCP_SERVICE_ACCOUNT_RE = re.compile(
+    r"\A[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com\Z"
+)
+_UUID_RE = re.compile(
+    r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE
+)
 
 
 class CredentialRef(BaseModel):
@@ -27,8 +33,12 @@ class CredentialRef(BaseModel):
     #: Capability tier this credential grants, e.g. "agent-observer" or
     #: "agent-experimenter". Mirrors the tiered ServiceAccounts in config/rbac.
     service_account: str = Field(min_length=1)
-    #: Optional cloud IAM role assumed per-pod (IRSA / Workload Identity).
+    #: AWS: the IAM role assumed per pod (IRSA / EKS Pod Identity).
     iam_role_arn: str | None = None
+    #: GCP: the Google service account bound by GKE Workload Identity.
+    gcp_service_account: str | None = None
+    #: Azure: the managed identity's client ID used by AKS Workload Identity.
+    azure_client_id: str | None = None
     #: Optional path in an external secret store; resolved at execution time.
     secret_store_path: str | None = None
 
@@ -38,6 +48,24 @@ class CredentialRef(BaseModel):
         # Cheap guard against someone stuffing an actual key into the ARN slot.
         if value and value.lower().startswith(("akia", "asia")):
             raise ValueError("iam_role_arn looks like an access key, not a role ARN")
+        return value
+    @field_validator("gcp_service_account")
+    @classmethod
+    def _valid_gcp_service_account(cls, value: str | None) -> str | None:
+        if value is not None and not _GCP_SERVICE_ACCOUNT_RE.match(value):
+            raise ValueError(
+                f"gcp_service_account {value!r} must be a service account email "
+                "(<name>@<project>.iam.gserviceaccount.com), not a key"
+            )
+        return value
+
+    @field_validator("azure_client_id")
+    @classmethod
+    def _valid_azure_client_id(cls, value: str | None) -> str | None:
+        if value is not None and not _UUID_RE.match(value):
+            raise ValueError(
+                f"azure_client_id {value!r} must be a managed identity client ID (a UUID)"
+            )
         return value
 
 
