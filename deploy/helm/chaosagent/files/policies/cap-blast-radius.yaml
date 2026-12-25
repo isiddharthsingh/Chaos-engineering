@@ -16,7 +16,7 @@ metadata:
     app.kubernetes.io/part-of: chaosagent
   annotations:
     policies.kyverno.io/description: >-
-      Cap chaos blast radius at 50% of matched pods. Mirrors chaosagent.policy
+      Cap chaos blast radius at 50% of matched pods (or machines). Mirrors chaosagent.policy
       rule id 'fault-blast-radius'.
 spec:
   validationFailureAction: Enforce
@@ -34,6 +34,7 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+                - PhysicalMachineChaos
               # Never DELETE: stopping a fault must not be refusable.
               operations: ["CREATE", "UPDATE"]
       validate:
@@ -58,6 +59,7 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+                - PhysicalMachineChaos
               operations: ["CREATE", "UPDATE"]
       preconditions:
         any:

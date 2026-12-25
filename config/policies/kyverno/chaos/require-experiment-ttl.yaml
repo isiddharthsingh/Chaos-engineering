@@ -30,6 +30,7 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+                - PhysicalMachineChaos
               # Never DELETE: stopping a fault must not be refusable.
               operations: ["CREATE", "UPDATE"]
       validate:
@@ -51,6 +52,7 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+                - PhysicalMachineChaos
               operations: ["CREATE", "UPDATE"]
       # Only evaluate the ceiling when a duration is present; absence is caught
       # by the rule above.
