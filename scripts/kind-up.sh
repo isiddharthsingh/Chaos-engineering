@@ -66,6 +66,9 @@ kubectl apply --server-side --force-conflicts \
 
 echo ">> applying the Litmus admission gate BEFORE the RBAC grant (order matters)"
 apply_policy_with_retry "${ROOT}/config/policies/kyverno/chaos/require-chaos-namespace-litmus.yaml"
+# The same limits, enforced by the API server itself: they hold when Kyverno
+# does not.
+kubectl_with_retry apply -f "${ROOT}/config/policies/native/guardrails.yaml"
 
 echo ">> applying chaosagent RBAC + base policy bundle"
 kubectl apply -f "${ROOT}/config/rbac/00-namespace-and-serviceaccounts.yaml"
