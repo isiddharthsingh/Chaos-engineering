@@ -71,7 +71,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
     env = EnvironmentTier(args.env) if args.env else None
     for target in _registry(args).list(environment=env):
         flag = "chaos-capable" if target.is_chaos_capable else "observe-only"
-        print(f"{target.id:20} {target.kind.value:14} {target.environment.value:8} {flag}")
+        print(
+            f"{target.id:20} {target.kind.value:14} {target.environment.value:8} {flag:14} "
+            f"{target.provider:8} {target.kube_context or '-'}"
+        )
     return 0
 
 

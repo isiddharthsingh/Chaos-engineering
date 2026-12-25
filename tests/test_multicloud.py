@@ -147,3 +147,12 @@ def test_the_cli_refuses_a_context_that_does_not_reach_the_target(
     )
     assert code == 2
     assert "does not reach target 'cluster'" in capsys.readouterr().err
+
+
+def test_list_shows_provider_and_context(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _register(tmp_path, kube_context="aks-staging", provider="aks")
+    assert cli.main(["--store", str(store), "list"]) == 0
+    out = capsys.readouterr().out
+    assert "aks" in out and "aks-staging" in out
