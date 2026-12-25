@@ -3,6 +3,7 @@ GCP / on-prem VM groups, each bound to the kube context that reaches it."""
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from chaosagent.domain.enums import TargetKind
 from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.resolve import ContextConflictError, resolve_kube_context
 from chaosagent.server.backend import AgentBackend, AgentConfig
+from chaosagent.server.cli import _machines
 from chaosagent.server.runs import RunKind
 from lifecycle_rig import experiment_spec
 from server_rig import AGENT_TARGET, FakeFactory
@@ -175,6 +177,36 @@ def test_list_shows_provider_and_context(
 
 
 # -- the in-cluster agent's VM group -----------------------------------------------------
+
+
+def _serve_args(**values: Any) -> argparse.Namespace:
+    base = {"machine_namespace": None, "machines_target_id": None, "machines_provider": None}
+    base.update(values)
+    return argparse.Namespace(**base)
+
+
+def test_the_agent_serves_a_vm_group_only_when_machine_namespaces_are_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("MACHINE_NAMESPACES", "MACHINES_TARGET_ID", "MACHINES_PROVIDER"):
+        monkeypatch.delenv(f"CHAOSAGENT_{name}", raising=False)
+    assert _machines(_serve_args(), AGENT_TARGET) is None
+    group = _machines(_serve_args(machine_namespace=["vms"], machines_provider="aws"), AGENT_TARGET)
+    assert isinstance(group, Target)
+    assert (group.id, group.kind, group.provider) == ("vms", TargetKind.VM_GROUP, "aws")
+    assert group.environment is AGENT_TARGET.environment  # one agent, one tier
+    monkeypatch.setenv("CHAOSAGENT_MACHINE_NAMESPACES", "vms-a, vms-b")
+    from_env = _machines(_serve_args(), AGENT_TARGET)
+    assert isinstance(from_env, Target) and from_env.allowed_namespaces == ["vms-a", "vms-b"]
+
+
+def test_a_namespace_holds_workloads_or_machines_not_both() -> None:
+    overlap = _machines(_serve_args(machine_namespace=["boutique"]), AGENT_TARGET)
+    assert isinstance(overlap, str) and "both" in overlap
+    same_id = _machines(
+        _serve_args(machine_namespace=["vms"], machines_target_id=AGENT_TARGET.id), AGENT_TARGET
+    )
+    assert isinstance(same_id, str) and "own target id" in same_id
 
 
 def _machine_backend() -> AgentBackend:
