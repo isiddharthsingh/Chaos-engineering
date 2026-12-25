@@ -22,9 +22,11 @@ only runs typed specs. Planning from plain English happens on the client
 
 ## Install
 
-Prerequisites, installed separately: **Kyverno** (the admission gates — the
-chart refuses to install its write grants without it), **Chaos Mesh** (faults),
-the **k6 operator** (load), and a **Prometheus** that scrapes kube-state-metrics.
+Prerequisites, installed separately: Kubernetes 1.30 or newer, **Kyverno** (the
+admission gates — the chart refuses to install its write grants without it),
+**Chaos Mesh** (faults), the **k6 operator** (load), and a **Prometheus** that
+scrapes kube-state-metrics. Run at least three Kyverno admission pods: while
+none is running, faults are refused and so are the cluster's HPA updates.
 
 ```bash
 # 1. Build the image and push it somewhere the cluster can pull from.
@@ -45,6 +47,11 @@ kubectl label namespace shop chaos-enabled=true
 kubectl label namespace checkout chaos-enabled=true
 ```
 
+If `scripts/install-cluster.sh` prepared the cluster, add
+`--take-ownership --force-conflicts` to the install (Helm 3.17+:
+`--take-ownership` only). The script already applied the policies and RBAC the
+chart contains, and Helm refuses to install over objects it does not own.
+
 | Value | Meaning |
 |---|---|
 | `target.environment` | **Required**: `dev`, `staging` or `prod`. There is no default. On `prod` the policy engine refuses every chaos and load action. |
@@ -55,9 +62,13 @@ kubectl label namespace checkout chaos-enabled=true
 | `k6.image` | Runner image, for mirrored or air-gapped registries. |
 | `auth.existingSecret` | A Secret with the API token under key `token`. Empty: the chart generates one and keeps it across upgrades. |
 | `persistence.enabled` | Keep run records on a PVC. Off: they live in an `emptyDir` and are lost when the pod is replaced. |
+| `machines.namespaces` | Namespaces of chaosd VMs (`PhysicalMachine` objects) the agent also serves, as a VM group. Each gets the experimenter Role; the chart adds the cluster-wide `use` grant Chaos Mesh requires. A namespace holds workloads or machines, never both. See [`multi-cloud-and-vms.md`](multi-cloud-and-vms.md). |
+| `machines.targetId`, `machines.provider` | How specs name the VM group (default `vms`), and where the machines run (`aws`, `azure`, `gcp`, `onprem`). |
 
 What the chart installs: the two ServiceAccounts, the read-only ClusterRole,
-the experimenter Role in each namespace, the eight Kyverno policies, the k6
+the experimenter Role in each namespace, the ten Kyverno policies, the
+same core limits as built-in admission policies (these hold when Kyverno does
+not), the k6
 scenario ConfigMap in each namespace, the token Secret, and one Deployment
 (one replica, non-root, read-only root filesystem, all capabilities dropped)
 behind a ClusterIP Service.
@@ -101,7 +112,7 @@ Every `/api/v1` route needs `Authorization: Bearer <token>`.
 | Route | |
 |---|---|
 | `GET /healthz`, `GET /readyz` | Liveness and readiness. No auth. |
-| `GET /api/v1/info` | The target, its namespaces, the kinds of run, the policy caps runs are judged by, queue counts. |
+| `GET /api/v1/info` | The target, its namespaces, the VM group it serves (if any), the kinds of run, the policy caps runs are judged by, queue counts. |
 | `POST /api/v1/runs` | `{"kind": "loadtest", "spec": {...}, "dry_run": false}` → `202` with the run. `400` names what is wrong with the spec; `429` when the queue is full; `503` when the agent cannot write its run journal. |
 | `GET /api/v1/runs[?limit=N]` | Recent runs, newest first. |
 | `GET /api/v1/runs/{id}` | One run with its report. |
