@@ -10,8 +10,13 @@ import pytest
 from pydantic import ValidationError
 
 from chaosagent import cli
+from chaosagent.domain.enums import TargetKind
 from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.resolve import ContextConflictError, resolve_kube_context
+from chaosagent.server.backend import AgentBackend, AgentConfig
+from chaosagent.server.runs import RunKind
+from lifecycle_rig import experiment_spec
+from server_rig import AGENT_TARGET, FakeFactory
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -167,3 +172,35 @@ def test_list_shows_provider_and_context(
     assert cli.main(["--store", str(store), "list"]) == 0
     out = capsys.readouterr().out
     assert "aks" in out and "aks-staging" in out
+
+
+# -- the in-cluster agent's VM group -----------------------------------------------------
+
+
+def _machine_backend() -> AgentBackend:
+    machines = Target(
+        id="vms",
+        name="VMs",
+        kind=TargetKind.VM_GROUP,
+        environment=AGENT_TARGET.environment,
+        provider="gcp",
+        allowed_namespaces=["vms"],
+        credential=CredentialRef(service_account="agent-experimenter"),
+    )
+    return AgentBackend(AgentConfig(target=AGENT_TARGET, machines=machines), FakeFactory())
+
+
+def test_the_agent_accepts_specs_for_its_cluster_and_its_vm_group() -> None:
+    backend = _machine_backend()
+    vm_spec = experiment_spec(target_id="vms", namespace="vms").model_dump(mode="json")
+    assert backend.validate(RunKind.EXPERIMENT, vm_spec).document["target_id"] == "vms"
+    cluster_spec = experiment_spec().model_dump(mode="json")
+    del cluster_spec["target_id"]  # omitted: the cluster
+    validated = backend.validate(RunKind.EXPERIMENT, cluster_spec)
+    assert validated.document["target_id"] == AGENT_TARGET.id
+    other = experiment_spec(target_id="elsewhere").model_dump(mode="json")
+    with pytest.raises(ValueError, match="this agent serves 'kind-local' and 'vms'"):
+        backend.validate(RunKind.EXPERIMENT, other)
+    info = backend.info()
+    assert info["machines"]["kind"] == "vm_group" and info["machines"]["namespaces"] == ["vms"]
+    assert "vms" in backend.registry
