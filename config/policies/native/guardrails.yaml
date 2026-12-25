@@ -138,3 +138,62 @@ metadata:
 spec:
   policyName: chaosagent-fault-guardrails
   validationActions: ["Deny"]
+---
+# What the agent may scale, and by how much. Bound to the agent's write identity
+# only: the HorizontalPodAutoscaler, people and pipelines use the same calls. An
+# auto-revert always fits: the engine refuses any change whose inverse would
+# not (revert-admissible).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: chaosagent-capacity-guardrails
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["deployments", "deployments/scale", "statefulsets", "statefulsets/scale"]
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["horizontalpodautoscalers"]
+  matchConditions:
+    - name: the-agent-only
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:chaos-agent-system:agent-experimenter'
+  variables:
+    - name: maxPercent
+      expression: "50"
+    - name: isHpa
+      expression: "request.resource.resource == 'horizontalpodautoscalers'"
+    # [before, after] for each number that may change. A Scale at 0 omits
+    # spec.replicas; an HPA without minReplicas has 1.
+    - name: changes
+      expression: >-
+        variables.isHpa
+        ? [[has(oldObject.spec.minReplicas) ? int(oldObject.spec.minReplicas) : 1,
+            has(object.spec.minReplicas) ? int(object.spec.minReplicas) : 1],
+           [int(oldObject.spec.maxReplicas), int(object.spec.maxReplicas)]]
+        : [[has(oldObject.spec.replicas) ? int(oldObject.spec.replicas) : 0,
+            has(object.spec.replicas) ? int(object.spec.replicas) : 0]]
+  validations:
+    - expression: >-
+        variables.changes.all(c,
+          (c[1] > c[0] ? c[1] - c[0] : c[0] - c[1]) * 100 <= variables.maxPercent * c[0])
+      message: >-
+        [replica-cap] the agent may change a replica count or bound by at most
+        50%, and may not scale up from 0.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: chaosagent-capacity-guardrails
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+spec:
+  policyName: chaosagent-capacity-guardrails
+  validationActions: ["Deny"]

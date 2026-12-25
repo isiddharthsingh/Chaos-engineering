@@ -269,6 +269,20 @@ def test_the_api_server_itself_enforces_the_fault_guardrails() -> None:
         assert field in text
 
 
+def test_the_api_server_itself_enforces_the_replica_cap() -> None:
+    from chaosagent.execute.kubernetes import EXPERIMENTER_USER
+
+    spec = _native("chaosagent-capacity-guardrails")
+    # The agent only: the cluster's own autoscaler makes the same calls.
+    (condition,) = spec["matchConditions"]
+    assert condition["expression"] == f"request.userInfo.username == '{EXPERIMENTER_USER}'"
+    variables = {v["name"]: v["expression"] for v in spec["variables"]}
+    cap = load_policy_config().max_replica_pct_change
+    assert int(variables["maxPercent"]) == round(cap * 100)
+    for field in ("spec.replicas", "spec.minReplicas", "spec.maxReplicas"):
+        assert field in variables["changes"]
+
+
 def test_replica_cap_matches_engine_config() -> None:
     # Anti-drift: the Kyverno deny must actually block changes ABOVE the engine's
     # max_replica_pct_change. Assert on the parsed deny condition (operator + value),
