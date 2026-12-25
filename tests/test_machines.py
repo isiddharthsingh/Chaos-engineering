@@ -13,11 +13,12 @@ import pytest
 from pydantic import ValidationError
 
 from chaosagent.domain.actions import FaultSpec
-from chaosagent.domain.enums import FaultType
+from chaosagent.domain.enums import FaultType, TargetKind
 from chaosagent.execute.kubernetes import PLURALS
 from chaosagent.faults import (
     VM_ACTIONS,
     UnsupportedFaultError,
+    compose_for_target,
     compose_networkchaos,
     compose_physicalmachinechaos,
 )
@@ -239,3 +240,19 @@ def test_pod_network_faults_refuse_the_machine_only_knobs() -> None:
     )
     with pytest.raises(ValueError, match="VM-group targets only"):
         compose_networkchaos(fault, namespace="boutique")
+
+
+# -- dispatch: the registered target decides pods or machines ------------------------
+
+
+def test_the_target_kind_picks_the_engine_kind() -> None:
+    fault = _fault(FaultType.CPU_STRESS)
+    pod = compose_for_target(fault, target_kind=TargetKind.KUBERNETES, namespace="boutique")
+    vm = compose_for_target(fault, target_kind=TargetKind.VM_GROUP, namespace="vms")
+    assert (pod["kind"], vm["kind"]) == ("StressChaos", "PhysicalMachineChaos")
+    with pytest.raises(UnsupportedFaultError, match="cloud_account"):
+        compose_for_target(fault, target_kind=TargetKind.CLOUD_ACCOUNT, namespace="x")
+    with pytest.raises(ValueError, match="no containers"):
+        compose_for_target(
+            fault, target_kind=TargetKind.VM_GROUP, namespace="vms", container_names=("app",)
+        )
