@@ -15,16 +15,19 @@ from chaosagent.domain.enums import FaultType
 from chaosagent.faults.chaosmesh import UnsupportedFaultError, compose_podchaos
 from chaosagent.faults.dns import compose_dnschaos
 from chaosagent.faults.io import compose_iochaos
+from chaosagent.faults.machines import VM_ACTIONS, compose_physicalmachinechaos
 from chaosagent.faults.network import compose_networkchaos
 from chaosagent.faults.stress import compose_stresschaos
 from chaosagent.faults.timechaos import compose_timechaos
 
 __all__ = [
+    "VM_ACTIONS",
     "UnsupportedFaultError",
     "compose_cr",
     "compose_dnschaos",
     "compose_iochaos",
     "compose_networkchaos",
+    "compose_physicalmachinechaos",
     "compose_podchaos",
     "compose_stresschaos",
     "compose_timechaos",
@@ -57,11 +60,12 @@ def compose_cr(
     name: str | None = None,
     container_names: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Compose the Chaos Mesh CR for any supported fault type."""
+    """Compose the Chaos Mesh CR for any supported pod fault type."""
     composer = _COMPOSERS.get(fault.fault_type)
     if composer is None:
+        where = " (it runs on VM-group targets only)" if fault.fault_type in VM_ACTIONS else ""
         raise UnsupportedFaultError(
-            f"fault type {fault.fault_type.value!r} has no composer"
+            f"fault type {fault.fault_type.value!r} has no pod composer{where}"
         )
     if composer in _NO_CONTAINER_NAMES:
         if container_names:

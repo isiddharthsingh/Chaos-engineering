@@ -199,6 +199,12 @@ def test_compose_cr_covers_every_fault_type() -> None:
     assert dispatched | {FaultType.PROCESS_KILL} == set(FaultType)
 
 
+def test_compose_cr_refuses_a_machine_only_fault_with_the_reason() -> None:
+    fault = _fault(fault_type=FaultType.PROCESS_KILL, process={"name": "nginx"})
+    with pytest.raises(UnsupportedFaultError, match="VM-group targets only"):
+        compose_cr(fault, namespace="boutique")
+
+
 def test_compose_cr_forwards_name_and_container_names() -> None:
     fault = _fault(fault_type=FaultType.CONTAINER_KILL, container_names=("server",))
     cr = compose_cr(

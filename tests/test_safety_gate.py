@@ -3,7 +3,8 @@
 Per the plan, this test is what makes "fully autonomous" defensible. It asserts
 the deterministic guardrails hold regardless of LLM behaviour:
 
-  * a fault CANNOT execute outside a chaos-enabled namespace,
+  * a fault CANNOT execute outside a chaos-enabled namespace — on pods or VMs,
+  * a VM fault CANNOT reach a machine outside its own namespace's registry,
   * a capacity action CANNOT exceed the replica cap,
   * NO state-changing action can reach a prod target,
   * the loop auto-aborts within the deadline of a synthetic SLO breach,
@@ -22,7 +23,7 @@ from chaosagent.domain.policy import PolicyDecision
 from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.execute import ChaosMeshExecutor, ExecutionDenied
 from chaosagent.experiment import ExperimentSpec, ExperimentState, LifecycleDeps, run_lifecycle
-from chaosagent.faults import compose_podchaos
+from chaosagent.faults import VM_ACTIONS, compose_physicalmachinechaos, compose_podchaos
 from chaosagent.policy import PolicyEngine
 from chaosagent.registry import TargetRegistry
 from fakes import FakeClock, FakeCustomObjectsApi, FakeExecutor, ScriptedPrometheus
@@ -47,6 +48,8 @@ def test_fault_outside_chaos_enabled_namespace_is_denied() -> None:
     decision = ENGINE.evaluate(action)
     assert decision.allowed is False
     assert "require-chaos-namespace" in {v.rule for v in decision.violations}
+
+
 def test_vm_fault_outside_chaos_enabled_namespace_is_denied() -> None:
     action = ProposedAction(
         action_type=ActionType.INJECT_FAULT,
@@ -66,6 +69,47 @@ def test_vm_fault_outside_chaos_enabled_namespace_is_denied() -> None:
     decision = ENGINE.evaluate(action)
     assert decision.allowed is False
     assert "require-chaos-namespace" in {v.rule for v in decision.violations}
+
+
+_VM_BLOCKS: dict[FaultType, dict[str, object]] = {
+    FaultType.CPU_STRESS: {"stress": {"cpu_workers": 1, "cpu_load_percent": 50}},
+    FaultType.MEMORY_STRESS: {"stress": {"memory_size": "64MB"}},
+    FaultType.NETWORK_LATENCY: {
+        "network": {"action": "delay", "latency_ms": 10, "device": "eth0", "destination": "a.b"}
+    },
+    FaultType.NETWORK_LOSS: {
+        "network": {"action": "loss", "loss_percent": 10, "device": "eth0", "destination": "a.b"}
+    },
+    FaultType.NETWORK_PARTITION: {
+        "network": {"action": "partition", "device": "eth0", "destination": "10.0.0.1"}
+    },
+    FaultType.PROCESS_KILL: {"process": {"name": "nginx"}},
+}
+
+
+@pytest.mark.parametrize("fault_type", list(VM_ACTIONS))
+@pytest.mark.parametrize("ratio", [0.01, 0.3, 0.5])
+def test_a_vm_fault_reaches_only_registered_machines_in_its_own_namespace(
+    fault_type: FaultType, ratio: float
+) -> None:
+    # The composer half of require-registered-machines: no raw chaosd address,
+    # a selector confined to the experiment's namespace, a bounded percentage
+    # and a self-revert timer — for every machine fault type.
+    fault = FaultSpec.model_validate(
+        {
+            "fault_type": fault_type,
+            "selector": {"app": "checkout"},
+            "ratio": ratio,
+            "duration_seconds": 60,
+            **_VM_BLOCKS[fault_type],
+        }
+    )
+    spec = compose_physicalmachinechaos(fault, namespace="vms")["spec"]
+    assert "address" not in spec
+    assert spec["selector"]["namespaces"] == ["vms"]
+    assert spec["mode"] == "fixed-percent"
+    assert 1 <= int(spec["value"]) <= 50
+    assert spec["duration"] == "60s"
 
 
 @pytest.mark.parametrize("desired", [4, 5, 100])  # +100%, +150%, +2400% from 2

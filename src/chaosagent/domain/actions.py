@@ -265,9 +265,10 @@ class FaultSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     fault_type: FaultType
-    #: Label selector identifying the blast radius (e.g. {"app": "payments"}).
+    #: Label selector identifying the blast radius (e.g. {"app": "payments"}):
+    #: pod labels on a Kubernetes target, PhysicalMachine labels on a VM group.
     selector: dict[str, str] = Field(default_factory=dict)
-    #: Fraction of matched pods to affect (0 < x <= 1) or an absolute count via mode.
+    #: Fraction of matched pods (or machines) to affect (0 < x <= 1).
     ratio: float = Field(default=1.0, gt=0.0, le=1.0)
     #: How long the fault runs before the engine self-reverts.
     duration_seconds: int = Field(gt=0)
