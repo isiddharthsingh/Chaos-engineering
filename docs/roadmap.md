@@ -1,4 +1,4 @@
-# Roadmap — Phases 1–3, load tests and the in-cluster agent (all complete), and what is next
+# Roadmap — Phases 1–3, load tests, the in-cluster agent and Phase 4a (all complete), and what is next
 
 The build plan for Phases 1–3, mapped to the existing code so a fresh session
 can start immediately. Phase 0 (foundations + guardrail spine) is complete; see
@@ -270,21 +270,91 @@ which could not be exercised where the Helm repositories are unreachable.
 
 ---
 
+## Phase 4a — Clusters on any cloud, and VM groups — ✅ complete
+
+**Goal:** run the same agents against a cluster on EKS, AKS, GKE or on-prem,
+and against groups of VMs on AWS, Azure, GCP or on-prem, without a second
+safety spine. Guide: [`multi-cloud-and-vms.md`](multi-cloud-and-vms.md).
+
+The VM design changed from the earlier sketch (chaosd driven over SSM Run
+Command). VMs now go through Chaos Mesh's `PhysicalMachineChaos` and chaosd
+over mTLS, which keeps every VM fault on the existing path: engine, gate,
+Kyverno dry-run, executor, observe loop, auto-abort, sweep and the installed
+agent. No code calls a cloud API.
+
+### Components
+
+| Component | Where |
+|---|---|
+| `Target.kube_context`, per-kind providers, per-cloud workload identity | `src/chaosagent/domain/targets.py` |
+| `--context` defaulting and conflict refusal (exit 2) | `src/chaosagent/resolve.py`, `src/chaosagent/cli.py` |
+| `PhysicalMachineChaos` composer, `compose_for_target`, `process_kill` | `src/chaosagent/faults/machines.py`, `faults/__init__.py`, `domain/actions.py` |
+| VM-group checks in the lifecycles (no load, no load tests, no scaling) | `src/chaosagent/{experiment,loadtest,capacity}/` |
+| `require-registered-machines`, `require-local-cluster` and the `PhysicalMachineChaos` kinds in the chaos policies | `config/policies/kyverno/chaos/` and the chart copies |
+| Experimenter grant on `physicalmachinechaos` plus the cluster-wide `use` verb | `config/rbac/02-experimenter-role.yaml`, `04-experimenter-machines.yaml` |
+| The installed agent serving a VM group beside its cluster | `src/chaosagent/server/`, Helm `machines.*` values |
+| Install on any cluster; onboard a VM; local VM rig | `scripts/install-cluster.sh`, `add-vm.sh`, `install-chaosd.sh`, `vm-rig-{up,down}.sh`, `deploy/vm-rig/` |
+
+### Verified on the rig — 2026-12-24
+
+On kind with Chaos Mesh 2.8.10, against two Ubuntu containers that went
+through `add-vm.sh` and `install-chaosd.sh` (chaosd v1.7.1):
+
+- CPU stress hit exactly one of the two machines (50%). chaosd was called
+  over mTLS from a node, and the controller undid the fault with
+  `DELETE /api/attack/<uid>` at the 60 s duration. Score 100/100, exit 0.
+- Memory stress and a 200 ms ± 20 ms delay to one host passed and left no
+  process or qdisc behind.
+- A `process_kill` of node_exporter and a partition from Prometheus each
+  breached the hypothesis and were deleted on the same tick (exit 3).
+- All six VM fault types passed the CRD schema, Chaos Mesh's webhook and
+  Kyverno in a server-side dry-run.
+- Refused: a pod fault on the VM group (exit 2), a raw `spec.address` and a
+  cross-namespace selector (Kyverno), a mismatched `--context` (exit 2), and
+  machine registration by the experimenter (RBAC). Without the `use` grant,
+  Chaos Mesh's webhook refuses every `PhysicalMachineChaos`.
+- Machine faults probed as the experimenter: 11 shapes refused
+  (raw address, `remoteCluster`, `physicalMachines` in its own and another
+  namespace, another namespace, `user_defined`, `file-delete`, `clock`,
+  `recoverCmd`, raw stress-ng options on both stressors), the six composed
+  faults admitted. A `Schedule` wrapping `user_defined` never got its fault
+  created.
+- No fault of any kind can be sent to another cluster (`spec.remoteCluster`),
+  directly or through a `Schedule` (`require-local-cluster`).
+- The limits hold without Kyverno. With it removed, the native policies judged
+  46 probes and 17 composed faults and scaling changes correctly. Across a
+  Kyverno comeback that emptied its rule list, 438 of 438 forbidden requests
+  were refused; without them, everything was admitted in that window. With
+  three replicas, killing the lead pod admitted nothing forbidden.
+- chaosd's plain-HTTP port is unreachable from the cluster, and the mTLS port
+  answers 401 without a client certificate.
+
+Defects found and fixed in the pass: `--host` binds both of chaosd's
+listeners, so loopback-only HTTP hid the mTLS port as well (the installer now
+binds all interfaces and firewalls the HTTP port), and two report suggestions
+spoke only of pods. Found and documented: chaosd's network faults filter IPv4
+only, so on a dual-stack network traffic over IPv6 slips past them. Not run:
+`network_loss` live (dry-run only), and any real EKS/AKS/GKE cluster or cloud
+VM.
+
+---
+
 ## Next
 
-Phases 0–3, load tests and the in-cluster agent are complete. Two items remain
-open, in this order:
+Phases 0–3, load tests, the in-cluster agent and Phase 4a are complete. Open,
+in this order:
 
-1. **Phase 2 cloud parity** — the same agents against a real EKS staging
-   cluster (`examples/target-eks-staging.json`, IRSA on the experimenter SA).
-   Blocked on a live cluster: the only EKS context on hand no longer resolves.
-2. **Phase 4** (below) — needs its own build-ready plan (`phase-4-plan.md`)
-   before a session starts on it.
+1. **Cloud parity** — the same agents against real staging infrastructure:
+   an EKS cluster (`examples/target-eks-staging.json`, IRSA on the
+   experimenter SA), then AKS and GKE, then a VM group on each cloud
+   (`examples/target-{aws,azure,gcp}-vms-staging.json`). Blocked on live
+   infrastructure: the only EKS context on hand no longer resolves.
+2. **The rest of Phase 4** (below) — needs its own build-ready plan
+   (`phase-4-plan.md`) before a session starts on it.
 
 ## Later (context only)
 
-- **Phase 4** — multi-cloud (AKS/GKE) + VM faults via `chaosd`/ChaosBlade over
-  **SSM (no SSH)**; cloud-service faults via AWS FIS / Azure Chaos Studio;
+- **Phase 4** — cloud-service faults via AWS FIS / Azure Chaos Studio;
   **Temporal** for durable multi-hour runs; the human-escalation path for prod
   (scoped, time-boxed credential); Karpenter/KEDA/VPA *writes* (cluster-scoped
   credentials need their own gate design); web dashboard.
