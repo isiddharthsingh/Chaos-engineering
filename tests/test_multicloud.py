@@ -4,6 +4,7 @@ GCP / on-prem VM groups, each bound to the kube context that reaches it."""
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,10 @@ import pytest
 from pydantic import ValidationError
 
 from chaosagent import cli
-from chaosagent.domain.enums import TargetKind
+from chaosagent.domain.enums import EnvironmentTier, TargetKind
 from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.resolve import ContextConflictError, resolve_kube_context
+from chaosagent.server import agent_cli
 from chaosagent.server.backend import AgentBackend, AgentConfig
 from chaosagent.server.cli import _machines
 from chaosagent.server.runs import RunKind
@@ -236,3 +238,31 @@ def test_the_agent_accepts_specs_for_its_cluster_and_its_vm_group() -> None:
     info = backend.info()
     assert info["machines"]["kind"] == "vm_group" and info["machines"]["namespaces"] == ["vms"]
     assert "vms" in backend.registry
+
+
+def test_agent_plan_in_a_machine_namespace_plans_for_the_vm_group() -> None:
+    info: dict[str, Any] = {
+        "target": {"id": "c", "environment": "dev", "provider": "eks", "namespaces": ["shop"]},
+        "machines": {
+            "id": "vms",
+            "kind": "vm_group",
+            "environment": "dev",
+            "provider": "aws",
+            "namespaces": ["vms"],
+        },
+    }
+    served = agent_cli._served_targets(info)
+    assert not isinstance(served, str)
+    assert [(t.id, t.kind) for t in served] == [
+        ("c", TargetKind.KUBERNETES),
+        ("vms", TargetKind.VM_GROUP),
+    ]
+    assert served[1].environment is EnvironmentTier.DEV
+    # An agent from before providers were checked may report any text.
+    older = {"target": {**info["target"], "provider": "k3s"}}
+    from_older = agent_cli._served_targets(older)
+    assert not isinstance(from_older, str) and from_older[0].provider == "unknown"
+    info["machines"] = None
+    only_cluster = agent_cli._served_targets(info)
+    assert not isinstance(only_cluster, str) and len(only_cluster) == 1
+    assert json.dumps(info)  # the info stays plain JSON

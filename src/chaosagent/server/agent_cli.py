@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from chaosagent.agents.intent import MODEL_ENV, PLAN_KINDS, PLANNERS
 from chaosagent.domain.enums import EnvironmentTier, TargetKind
 from chaosagent.domain.policy import PolicyConfig
-from chaosagent.domain.targets import CredentialRef, Target
+from chaosagent.domain.targets import PROVIDER_FROM_RECORD, CredentialRef, Target
 from chaosagent.output import write_report, write_text_file
 from chaosagent.server.client import AgentClient, AgentClientError
 from chaosagent.server.runs import RunKind
@@ -204,23 +204,33 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
-def _served_target(info: dict[str, Any]) -> Target | str:
-    """The target an agent's ``info`` describes — enough to scope a plan."""
-    described = info.get("target")
+def _target_from(described: object, kind: TargetKind) -> Target:
+    if not isinstance(described, dict):
+        raise ValueError("no target in its info")
+    return Target.model_validate(
+        {
+            "id": described["id"],
+            "name": described.get("name") or described["id"],
+            "kind": TargetKind(described.get("kind") or kind.value),
+            "environment": EnvironmentTier(described["environment"]),
+            "provider": described.get("provider") or "unknown",
+            "allowed_namespaces": list(described.get("namespaces") or []),
+            "credential": CredentialRef(service_account="agent-experimenter"),
+        },
+        context=PROVIDER_FROM_RECORD,
+    )
+
+
+def _served_targets(info: dict[str, Any]) -> list[Target] | str:
+    """The targets an agent's ``info`` describes — its cluster, then its VM
+    group if it serves one — enough to scope a plan."""
     try:
-        if not isinstance(described, dict):
-            raise ValueError("no target in its info")
-        return Target(
-            id=described["id"],
-            name=described.get("name") or described["id"],
-            kind=TargetKind.KUBERNETES,
-            environment=EnvironmentTier(described["environment"]),
-            provider=described.get("provider") or "unknown",
-            allowed_namespaces=list(described.get("namespaces") or []),
-            credential=CredentialRef(service_account="agent-experimenter"),
-        )
+        served = [_target_from(info.get("target"), TargetKind.KUBERNETES)]
+        if info.get("machines") is not None:
+            served.append(_target_from(info["machines"], TargetKind.VM_GROUP))
     except (KeyError, ValidationError, ValueError) as exc:
         return f"the agent did not describe its target usefully: {exc}"
+    return served
 
 
 def _served_policy(info: dict[str, Any]) -> PolicyConfig | None:
@@ -247,13 +257,17 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             info = client.info()
         except AgentClientError as exc:
             return _fail(str(exc))
-    target = _served_target(info)
-    if isinstance(target, str):
-        return _fail(target)
-    if args.namespace not in target.allowed_namespaces:
+    served = _served_targets(info)
+    if isinstance(served, str):
+        return _fail(served)
+    # A namespace belongs to the cluster or to the VM group, never both, so it
+    # picks the target: a plan in a machine namespace is a VM experiment.
+    target = next((t for t in served if args.namespace in t.allowed_namespaces), None)
+    if target is None:
+        namespaces = [ns for t in served for ns in t.allowed_namespaces]
         print(
             f"error: namespace {args.namespace!r} is outside what the agent may act in: "
-            f"{', '.join(target.allowed_namespaces)}",
+            f"{', '.join(namespaces)}",
             file=sys.stderr,
         )
         return 2
