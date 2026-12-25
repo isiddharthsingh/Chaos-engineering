@@ -77,6 +77,11 @@ def test_the_chart_ships_the_packaged_k6_script() -> None:
     [
         ("observer-rules.yaml", "rbac/01-observer-clusterrole.yaml", "ClusterRole"),
         ("experimenter-rules.yaml", "rbac/02-experimenter-role.yaml", "Role"),
+        (
+            "experimenter-machines-rules.yaml",
+            "rbac/04-experimenter-machines.yaml",
+            "ClusterRole",
+        ),
     ],
 )
 def test_the_chart_grants_exactly_the_reviewed_rules(
@@ -93,13 +98,18 @@ def test_the_chart_version_is_the_package_version() -> None:
 
 
 def test_the_chart_never_templates_a_cluster_wide_write_binding() -> None:
-    # Statically: the only ClusterRoleBinding in the templates is the observer's.
-    bindings = [
+    # Statically: the only ClusterRoleBindings in the templates are the
+    # observer's (read-only) and the VM-group `use` grant, which writes nothing.
+    bindings = sorted(
         path.name
         for path in (_CHART / "templates").glob("*.yaml")
         if "kind: ClusterRoleBinding" in path.read_text()
-    ]
-    assert bindings == ["rbac-observer.yaml"]
+    )
+    assert bindings == ["rbac-experimenter-machines.yaml", "rbac-observer.yaml"]
+    machine_rules = yaml.safe_load(
+        (_CHART / "files" / "rbac" / "experimenter-machines-rules.yaml").read_text()
+    )
+    assert {verb for rule in machine_rules for verb in rule["verbs"]} == {"use"}
     assert "cluster-admin" not in "".join(
         path.read_text() for path in (_CHART / "templates").glob("*")
     )
@@ -142,6 +152,8 @@ def test_the_rendered_policies_are_the_reviewed_policies(
     assert len(shipped) == len(reviewed) == len(by_name)
     for policy in reviewed:
         assert by_name[policy["metadata"]["name"]] == policy
+
+
 @needs_helm
 def test_the_rendered_native_policies_are_the_reviewed_ones(
     rendered: list[dict[str, Any]],
@@ -298,6 +310,12 @@ def test_persistence_is_optional() -> None:
             {},
             "never experiments on itself",
         ),
+        ((*_BASE, "machines.namespaces={shop}"), {}, "workloads or machines, not both"),
+        (
+            (*_BASE, "machines.namespaces={vms}", "machines.targetId=in-cluster"),
+            {},
+            "must differ from target.id",
+        ),
     ],
 )
 def test_the_chart_refuses_an_unsafe_install(
@@ -305,3 +323,44 @@ def test_the_chart_refuses_an_unsafe_install(
 ) -> None:
     with pytest.raises(RuntimeError, match=reason):
         _render(*sets, **kwargs)
+
+
+@needs_helm
+def test_a_vm_group_gets_the_namespaced_role_and_only_the_use_grant() -> None:
+    rendered = _docs(_render(*_BASE, "machines.namespaces={vms}", "machines.provider=aws"))
+    reviewed = _config_docs("rbac/02-experimenter-role.yaml")
+    role = next(doc for doc in reviewed if doc["kind"] == "Role")
+    assert _one(rendered, "Role", "chaos-agent-experimenter", "vms")["rules"] == role["rules"]
+    machines = _config_docs("rbac/04-experimenter-machines.yaml")
+    for kind in ("ClusterRole", "ClusterRoleBinding"):
+        reviewed_doc = next(doc for doc in machines if doc["kind"] == kind)
+        shipped = _one(rendered, kind, "chaos-agent-experimenter-machines")
+        for field in ("rules", "roleRef", "subjects"):
+            assert shipped.get(field) == reviewed_doc.get(field), f"{kind}.{field}"
+    # A VM namespace holds PhysicalMachine objects, not a load-test target.
+    assert not [
+        doc
+        for doc in rendered
+        if doc["kind"] == "ConfigMap" and doc["metadata"].get("namespace") == "vms"
+    ]
+    deployment = _one(rendered, "Deployment", "chaosagent", _SYSTEM_NAMESPACE)
+    environment = {
+        entry["name"]: entry.get("value")
+        for entry in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert environment["CHAOSAGENT_MACHINE_NAMESPACES"] == "vms"
+    assert environment["CHAOSAGENT_MACHINES_TARGET_ID"] == "vms"
+    assert environment["CHAOSAGENT_MACHINES_PROVIDER"] == "aws"
+
+
+@needs_helm
+def test_without_a_vm_group_there_is_no_cluster_wide_experimenter_grant(
+    rendered: list[dict[str, Any]],
+) -> None:
+    names = {doc["metadata"]["name"] for doc in rendered if doc["kind"].startswith("Cluster")}
+    assert "chaos-agent-experimenter-machines" not in names
+    deployment = _one(rendered, "Deployment", "chaosagent", _SYSTEM_NAMESPACE)
+    environment = {
+        entry["name"] for entry in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert "CHAOSAGENT_MACHINE_NAMESPACES" not in environment

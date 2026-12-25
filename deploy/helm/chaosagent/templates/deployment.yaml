@@ -62,6 +62,16 @@ spec:
             {{- end }}
             - name: CHAOSAGENT_NAMESPACES
               value: {{ join "," .Values.namespaces | quote }}
+            {{- with .Values.machines.namespaces }}
+            - name: CHAOSAGENT_MACHINE_NAMESPACES
+              value: {{ join "," . | quote }}
+            - name: CHAOSAGENT_MACHINES_TARGET_ID
+              value: {{ $.Values.machines.targetId | quote }}
+            {{- with $.Values.machines.provider }}
+            - name: CHAOSAGENT_MACHINES_PROVIDER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             - name: CHAOSAGENT_PROMETHEUS_URL
               value: {{ .Values.prometheus.url | quote }}
             {{- with .Values.prometheus.remoteWriteUrl }}

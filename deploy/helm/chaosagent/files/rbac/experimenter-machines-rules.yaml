@@ -1,0 +1,3 @@
+  - apiGroups: ["chaos-mesh.org"]
+    resources: ["physicalmachinechaos"]
+    verbs: ["use"]

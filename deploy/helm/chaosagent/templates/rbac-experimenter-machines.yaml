@@ -1,0 +1,32 @@
+{{- if .Values.machines.namespaces }}
+# VM groups need the experimenter to hold cluster-wide `use` on
+# physicalmachinechaos (Chaos Mesh 2.8.10+ security mode). `use` writes
+# nothing; creating a fault still takes the namespaced Role above. Rendered
+# only when the agent serves a VM group. The rules are
+# files/rbac/experimenter-machines-rules.yaml, kept identical to
+# config/rbac/04-experimenter-machines.yaml by tests/test_helm_chart.py.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: chaos-agent-experimenter-machines
+  labels:
+    {{- include "chaosagent.labels" . | nindent 4 }}
+    chaosagent.dev/capability-tier: experimenter
+rules:
+{{ .Files.Get "files/rbac/experimenter-machines-rules.yaml" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: chaos-agent-experimenter-machines
+  labels:
+    {{- include "chaosagent.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: chaos-agent-experimenter-machines
+subjects:
+  - kind: ServiceAccount
+    name: agent-experimenter
+    namespace: {{ .Release.Namespace }}
+{{- end }}

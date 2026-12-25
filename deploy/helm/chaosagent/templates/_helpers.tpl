@@ -38,6 +38,17 @@ Everything the chart cannot safely default. Rendered once, from the Deployment.
 {{- if has (include "chaosagent.systemNamespace" .) .Values.namespaces }}
 {{- fail "the agent's own namespace cannot be one of its targets: it never experiments on itself" }}
 {{- end }}
+{{- range .Values.machines.namespaces }}
+{{- if has . $.Values.namespaces }}
+{{- fail (printf "namespace %q is listed in both namespaces and machines.namespaces; a namespace holds workloads or machines, not both" .) }}
+{{- end }}
+{{- if eq . (include "chaosagent.systemNamespace" $) }}
+{{- fail "the agent's own namespace cannot hold its VM group" }}
+{{- end }}
+{{- end }}
+{{- if and .Values.machines.namespaces (eq .Values.machines.targetId .Values.target.id) }}
+{{- fail "machines.targetId must differ from target.id: specs name the VM group by it" }}
+{{- end }}
 {{- if not (.Capabilities.APIVersions.Has "kyverno.io/v1") }}
 {{- fail "Kyverno is not installed (no kyverno.io/v1 API). The agent's write grants ship only together with their admission gates; install Kyverno first." }}
 {{- end }}

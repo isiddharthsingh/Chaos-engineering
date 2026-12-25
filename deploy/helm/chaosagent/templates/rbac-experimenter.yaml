@@ -1,8 +1,9 @@
 # Experimenter tier: write access, namespace-scoped by construction — one Role
-# and RoleBinding per listed namespace, never a ClusterRoleBinding. The rules
-# are files/rbac/experimenter-rules.yaml, kept identical to
+# and RoleBinding per listed namespace (workload and machine namespaces alike),
+# never a write grant through a ClusterRoleBinding. The rules are
+# files/rbac/experimenter-rules.yaml, kept identical to
 # config/rbac/02-experimenter-role.yaml by tests/test_helm_chart.py.
-{{- range .Values.namespaces }}
+{{- range concat .Values.namespaces .Values.machines.namespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
