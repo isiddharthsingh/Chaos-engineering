@@ -83,3 +83,6 @@ class FaultType(StrEnum):
     IO_STRESS = "io_stress"
     DNS_CHAOS = "dns_chaos"
     TIME_SKEW = "time_skew"
+    #: Kill a process on a machine (VM-group targets only; the pod analogue is
+    #: container_kill).
+    PROCESS_KILL = "process_kill"

@@ -47,6 +47,7 @@ VM_FAULTS: dict[FaultType, dict[str, Any]] = {
             "direction": "from",
         }
     },
+    FaultType.PROCESS_KILL: {"process": {"name": "nginx", "signal": 15}},
 }
 
 
@@ -101,6 +102,18 @@ def test_destination_is_sent_in_a_form_chaosd_reads(destination: str, sent: str)
                  "destination": destination},
     )  # fmt: skip
     assert fault.network is not None and fault.network.destination == sent
+
+
+@pytest.mark.parametrize("name", ["nginx; rm -rf /", "a b", "$(id)", ""])
+def test_process_names_carry_no_shell_syntax(name: str) -> None:
+    with pytest.raises(ValidationError):
+        _fault(FaultType.PROCESS_KILL, process={"name": name})
+
+
+def test_process_kill_takes_sigkill_or_sigterm_only() -> None:
+    assert _fault(FaultType.PROCESS_KILL, process={"name": "1234"}).process is not None
+    with pytest.raises(ValidationError):
+        _fault(FaultType.PROCESS_KILL, process={"name": "nginx", "signal": 19})
 
 
 def test_pod_network_faults_refuse_the_machine_only_knobs() -> None:

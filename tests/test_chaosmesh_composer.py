@@ -193,8 +193,10 @@ def test_compose_cr_routes_every_fault_type(
 
 
 def test_compose_cr_covers_every_fault_type() -> None:
+    # Every fault type composes for pods, except the machine-only ones, which
+    # compose for VM groups instead (tests/test_machines.py).
     dispatched = {fault_type for fault_type, _, _ in _DISPATCH_CASES}
-    assert dispatched == set(FaultType)
+    assert dispatched | {FaultType.PROCESS_KILL} == set(FaultType)
 
 
 def test_compose_cr_forwards_name_and_container_names() -> None:

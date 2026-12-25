@@ -47,6 +47,25 @@ def test_fault_outside_chaos_enabled_namespace_is_denied() -> None:
     decision = ENGINE.evaluate(action)
     assert decision.allowed is False
     assert "require-chaos-namespace" in {v.rule for v in decision.violations}
+def test_vm_fault_outside_chaos_enabled_namespace_is_denied() -> None:
+    action = ProposedAction(
+        action_type=ActionType.INJECT_FAULT,
+        target_id="vms",
+        environment=EnvironmentTier.DEV,
+        target_kind=TargetKind.VM_GROUP,
+        namespace="vms",
+        namespace_chaos_enabled=False,
+        fault=FaultSpec(
+            fault_type=FaultType.PROCESS_KILL,
+            ratio=0.3,
+            duration_seconds=60,
+            process={"name": "nginx"},  # type: ignore[arg-type]
+        ),
+        ttl_seconds=300,
+    )
+    decision = ENGINE.evaluate(action)
+    assert decision.allowed is False
+    assert "require-chaos-namespace" in {v.rule for v in decision.violations}
 
 
 @pytest.mark.parametrize("desired", [4, 5, 100])  # +100%, +150%, +2400% from 2

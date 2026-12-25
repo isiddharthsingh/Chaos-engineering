@@ -21,6 +21,8 @@ _HOSTNAME_RE = re.compile(
 #: The widest CIDR block a VM network fault may name. A wider one (0.0.0.0/1) is
 #: "all traffic" in all but name.
 _MIN_DESTINATION_PREFIX = 8
+#: A process name or PID as chaosd matches it: no spaces, no shell syntax.
+_PROCESS_RE = re.compile(r"\A[A-Za-z0-9._:+@/-]{1,64}\Z")
 
 
 class WorkloadRef(BaseModel):
@@ -208,6 +210,29 @@ class TimeFault(BaseModel):
     clock_ids: tuple[str, ...] = ()
 
 
+class ProcessFault(BaseModel):
+    """Parameters for killing a process on a machine (VM-group targets only).
+
+    Nothing restarts the process but the machine's own supervisor (systemd,
+    a container runtime), exactly as only a ReplicaSet brings back a killed
+    pod: what the experiment measures is whether it does.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: -> process.process (a process name, or a PID, as chaosd matches it).
+    name: str = Field(min_length=1)
+    #: -> process.signal: 9 (SIGKILL) or 15 (SIGTERM).
+    signal: Literal[9, 15] = 9
+
+    @field_validator("name")
+    @classmethod
+    def _valid_name(cls, value: str) -> str:
+        if not _PROCESS_RE.match(value):
+            raise ValueError(f"process {value!r} must be a process name or PID")
+        return value
+
+
 #: FaultType -> the parameter block it requires (None for the pod family, which
 #: is fully described by the shared selector/ratio/duration fields).
 _PARAM_BLOCKS: dict[FaultType, str | None] = {
@@ -222,9 +247,10 @@ _PARAM_BLOCKS: dict[FaultType, str | None] = {
     FaultType.IO_STRESS: "io",
     FaultType.DNS_CHAOS: "dns",
     FaultType.TIME_SKEW: "time",
+    FaultType.PROCESS_KILL: "process",
 }
 
-_BLOCK_FIELDS = ("network", "stress", "io", "dns", "time")
+_BLOCK_FIELDS = ("network", "stress", "io", "dns", "time", "process")
 
 
 class FaultSpec(BaseModel):
@@ -254,6 +280,7 @@ class FaultSpec(BaseModel):
     io: IOFault | None = None
     dns: DNSFault | None = None
     time: TimeFault | None = None
+    process: ProcessFault | None = None
 
     @model_validator(mode="after")
     def _block_matches_fault_type(self) -> FaultSpec:
