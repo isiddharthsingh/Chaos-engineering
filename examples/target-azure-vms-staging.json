@@ -1,0 +1,11 @@
+{
+  "id": "azure-vms-staging",
+  "name": "Checkout Azure VMs (staging)",
+  "kind": "vm_group",
+  "environment": "staging",
+  "provider": "azure",
+  "kube_context": "aks-staging",
+  "allowed_namespaces": ["vms"],
+  "labels": {"team": "checkout"},
+  "credential": {"service_account": "agent-experimenter"}
+}

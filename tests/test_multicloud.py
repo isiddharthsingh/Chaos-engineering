@@ -104,6 +104,14 @@ def test_every_example_target_is_valid(path: Path) -> None:
     assert target.is_chaos_capable
 
 
+def test_the_examples_cover_every_cloud_for_clusters_and_vms() -> None:
+    targets = [Target.model_validate_json(p.read_text()) for p in EXAMPLES.glob("target-*.json")]
+    clusters = {t.provider for t in targets if t.kind is TargetKind.KUBERNETES}
+    vms = {t.provider for t in targets if t.kind is TargetKind.VM_GROUP}
+    assert {"eks", "aks", "gke"} <= clusters
+    assert {"aws", "azure", "gcp"} <= vms
+
+
 def test_a_vm_group_needs_a_namespace_scope_to_be_chaos_capable() -> None:
     assert not _target(kind="vm_group", provider="aws", allowed_namespaces=[]).is_chaos_capable
     assert _target(kind="vm_group", provider="aws", allowed_namespaces=["vms"]).is_chaos_capable
@@ -266,3 +274,23 @@ def test_agent_plan_in_a_machine_namespace_plans_for_the_vm_group() -> None:
     only_cluster = agent_cli._served_targets(info)
     assert not isinstance(only_cluster, str) and len(only_cluster) == 1
     assert json.dumps(info)  # the info stays plain JSON
+
+
+@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("experiment-*.json")), ids=lambda p: p.name)
+def test_every_example_experiment_composes_for_the_target_it_names(path: Path) -> None:
+    from chaosagent.experiment import ExperimentSpec
+    from chaosagent.faults import compose_for_target
+
+    spec = ExperimentSpec.model_validate_json(path.read_text())
+    examples = [Target.model_validate_json(p.read_text()) for p in EXAMPLES.glob("target-*.json")]
+    targets = {t.id: t for t in examples}
+    target = targets[spec.target_id]
+    assert spec.namespace in target.allowed_namespaces
+    cr = compose_for_target(
+        spec.fault,
+        target_kind=target.kind,
+        namespace=spec.namespace,
+        container_names=spec.fault.container_names,
+    )
+    expected_vm = target.kind is TargetKind.VM_GROUP
+    assert (cr["kind"] == "PhysicalMachineChaos") is expected_vm

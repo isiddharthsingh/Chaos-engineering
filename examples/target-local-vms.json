@@ -1,0 +1,11 @@
+{
+  "id": "local-vms",
+  "name": "chaosd machines on the local kind rig",
+  "kind": "vm_group",
+  "environment": "dev",
+  "provider": "onprem",
+  "kube_context": "kind-chaosagent",
+  "allowed_namespaces": ["vms"],
+  "labels": {"team": "platform", "rig": "local"},
+  "credential": {"service_account": "agent-experimenter"}
+}

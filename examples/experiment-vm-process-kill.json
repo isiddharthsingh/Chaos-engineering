@@ -1,0 +1,24 @@
+{
+  "title": "the fleet keeps serving metrics when node_exporter dies on one machine",
+  "target_id": "local-vms",
+  "namespace": "vms",
+  "fault": {
+    "fault_type": "process_kill",
+    "selector": {"app": "checkout"},
+    "ratio": 0.5,
+    "duration_seconds": 30,
+    "process": {"name": "node_exporter", "signal": 9}
+  },
+  "hypotheses": [
+    {
+      "name": "at-least-one-machine-reachable",
+      "query": "count(up{namespace=\"vms\",job=\"vms\"} == 1)",
+      "comparator": ">=",
+      "threshold": 1
+    }
+  ],
+  "ttl_seconds": 300,
+  "observe_interval_seconds": 2.0,
+  "baseline_seconds": 10,
+  "recovery_seconds": 30
+}

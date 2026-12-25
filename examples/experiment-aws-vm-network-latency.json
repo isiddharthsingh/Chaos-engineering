@@ -1,0 +1,30 @@
+{
+  "title": "checkout keeps its error budget with 200ms to the database from half its instances",
+  "target_id": "aws-vms-staging",
+  "namespace": "vms",
+  "fault": {
+    "fault_type": "network_latency",
+    "selector": {"app": "checkout"},
+    "ratio": 0.5,
+    "duration_seconds": 300,
+    "network": {
+      "action": "delay",
+      "latency_ms": 200,
+      "jitter_ms": 20,
+      "device": "ens5",
+      "destination": "10.0.20.15"
+    }
+  },
+  "hypotheses": [
+    {
+      "name": "checkout-error-rate",
+      "query": "(sum(rate(http_requests_total{job=\"checkout\",code=~\"5..\"}[1m])) or vector(0)) / sum(rate(http_requests_total{job=\"checkout\"}[1m]))",
+      "comparator": "<",
+      "threshold": 0.05
+    }
+  ],
+  "ttl_seconds": 900,
+  "observe_interval_seconds": 5.0,
+  "baseline_seconds": 60,
+  "recovery_seconds": 120
+}

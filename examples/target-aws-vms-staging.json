@@ -1,0 +1,11 @@
+{
+  "id": "aws-vms-staging",
+  "name": "Checkout EC2 instances (staging)",
+  "kind": "vm_group",
+  "environment": "staging",
+  "provider": "aws",
+  "kube_context": "arn:aws:eks:us-east-1:123456789012:cluster/staging",
+  "allowed_namespaces": ["vms"],
+  "labels": {"team": "checkout"},
+  "credential": {"service_account": "agent-experimenter"}
+}

@@ -1,0 +1,24 @@
+{
+  "title": "checkout VMs stay up with one machine's CPU saturated",
+  "target_id": "local-vms",
+  "namespace": "vms",
+  "fault": {
+    "fault_type": "cpu_stress",
+    "selector": {"app": "checkout"},
+    "ratio": 0.5,
+    "duration_seconds": 60,
+    "stress": {"cpu_workers": 1, "cpu_load_percent": 80}
+  },
+  "hypotheses": [
+    {
+      "name": "every-machine-reachable",
+      "query": "count(up{namespace=\"vms\",job=\"vms\"} == 1)",
+      "comparator": ">=",
+      "threshold": 2
+    }
+  ],
+  "ttl_seconds": 300,
+  "observe_interval_seconds": 2.0,
+  "baseline_seconds": 10,
+  "recovery_seconds": 20
+}
