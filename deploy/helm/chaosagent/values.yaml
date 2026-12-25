@@ -11,6 +11,10 @@
 # Prerequisites, installed separately: Kyverno (the admission gates — the chart
 # refuses to install its write grants without them), Chaos Mesh (faults), the
 # k6 operator (load), and a Prometheus that scrapes kube-state-metrics.
+# scripts/install-cluster.sh installs Kyverno and Chaos Mesh on any cluster
+# (EKS, AKS, GKE, on-prem), and the k6 operator with --with-k6. It also applies
+# the policies and RBAC this chart contains, so after it add
+# `--take-ownership --force-conflicts` (Helm 3.17+: `--take-ownership` only).
 
 image:
   # Build it from this repository's Dockerfile and push it to your registry.

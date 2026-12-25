@@ -283,6 +283,25 @@ def test_the_api_server_itself_enforces_the_replica_cap() -> None:
         assert field in variables["changes"]
 
 
+def test_the_native_guardrails_are_installed_with_the_rest() -> None:
+    for script in ("install-cluster.sh", "kind-up.sh"):
+        text = (CONFIG_DIR.parent / "scripts" / script).read_text()
+        assert "config/policies/native/guardrails.yaml" in text
+
+
+def test_kyverno_keeps_an_admission_pod_through_node_maintenance() -> None:
+    # Kyverno's gates fail closed, so with no admission pod left every fault,
+    # and every HPA update in the cluster, is refused until one is back.
+    (pdb,) = _docs(CONFIG_DIR / "kyverno" / "admission-pdb.yaml")
+    assert (pdb["kind"], pdb["metadata"]["namespace"]) == ("PodDisruptionBudget", "kyverno")
+    assert pdb["spec"]["maxUnavailable"] == 1
+    labels = pdb["spec"]["selector"]["matchLabels"]
+    assert labels["app.kubernetes.io/component"] == "admission-controller"
+    installer = (CONFIG_DIR.parent / "scripts" / "install-cluster.sh").read_text()
+    assert "config/kyverno/admission-pdb.yaml" in installer
+    assert "KYVERNO_REPLICAS=3" in installer
+
+
 def test_replica_cap_matches_engine_config() -> None:
     # Anti-drift: the Kyverno deny must actually block changes ABOVE the engine's
     # max_replica_pct_change. Assert on the parsed deny condition (operator + value),
