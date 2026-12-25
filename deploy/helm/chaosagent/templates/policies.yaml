@@ -6,3 +6,9 @@
 ---
 {{ $.Files.Get $path }}
 {{- end }}
+{{- /* The same limits enforced by the API server itself, for when Kyverno is
+       not enforcing (config/policies/native/**, byte for byte). */}}
+{{- range $path, $_ := .Files.Glob "files/native/*.yaml" }}
+---
+{{ $.Files.Get $path }}
+{{- end }}

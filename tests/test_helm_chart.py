@@ -62,6 +62,12 @@ def test_the_chart_ships_every_admission_policy_byte_for_byte() -> None:
         assert shipped[name].read_bytes() == path.read_bytes(), f"{name} drifted from config/"
 
 
+def test_the_chart_ships_the_native_policy_byte_for_byte() -> None:
+    reviewed = {p.name: p.read_bytes() for p in (_CONFIG / "policies" / "native").glob("*.yaml")}
+    shipped = {p.name: p.read_bytes() for p in (_CHART / "files" / "native").glob("*.yaml")}
+    assert reviewed and shipped == reviewed
+
+
 def test_the_chart_ships_the_packaged_k6_script() -> None:
     assert (_CHART / "files" / "scenario.js").read_text() == scenario_script()
 
@@ -136,6 +142,12 @@ def test_the_rendered_policies_are_the_reviewed_policies(
     assert len(shipped) == len(reviewed) == len(by_name)
     for policy in reviewed:
         assert by_name[policy["metadata"]["name"]] == policy
+@needs_helm
+def test_the_rendered_native_policies_are_the_reviewed_ones(
+    rendered: list[dict[str, Any]],
+) -> None:
+    for doc in _config_docs("policies/native/guardrails.yaml"):
+        assert _one(rendered, doc["kind"], doc["metadata"]["name"]) == doc
 
 
 @needs_helm
