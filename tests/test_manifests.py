@@ -170,6 +170,30 @@ def test_machine_fault_grant_ships_with_its_gates() -> None:
     assert sorted(action["value"]) == sorted(VM_ACTIONS.values())
 
 
+def test_no_fault_can_be_sent_to_another_cluster() -> None:
+    # Every Chaos Mesh kind with a spec.remoteCluster field (2.8.10 CRDs), not
+    # only the ones the experimenter may create: it may create Schedules and
+    # Workflows, and Chaos Mesh's own identity creates whatever kind is inside.
+    policy = next(
+        d
+        for d in _docs(KYVERNO_DIR / "chaos" / "require-local-cluster.yaml")
+        if d["kind"] == "ClusterPolicy"
+    )
+    assert policy["spec"]["validationFailureAction"] == "Enforce"
+    (rule,) = policy["spec"]["rules"]
+    assert "exclude" not in rule
+    (match,) = rule["match"]["any"]
+    assert set(match) == {"resources"}, "must bind every identity, not just the agent"
+    assert set(match["resources"]["kinds"]) == {
+        "AWSChaos", "AzureChaos", "BlockChaos", "DNSChaos", "GCPChaos", "HTTPChaos", "IOChaos",
+        "JVMChaos", "KernelChaos", "NetworkChaos", "PhysicalMachineChaos", "PodChaos",
+        "StressChaos", "TimeChaos",
+    }  # fmt: skip
+    (condition,) = rule["validate"]["deny"]["conditions"]["any"]
+    assert "length(request.object.spec.remoteCluster ||" in condition["key"]
+    assert (condition["operator"], condition["value"]) == ("GreaterThan", 0)
+
+
 @pytest.mark.parametrize(
     "path",
     sorted([*(KYVERNO_DIR / "chaos").glob("*.yaml"), *(KYVERNO_DIR / "load").glob("*.yaml")]),
