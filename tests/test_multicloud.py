@@ -89,6 +89,12 @@ def test_cloud_identities_are_references_not_keys(credential: dict[str, str]) ->
         CredentialRef(service_account="agent-experimenter", **credential)
 
 
+@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("target-*.json")), ids=lambda p: p.name)
+def test_every_example_target_is_valid(path: Path) -> None:
+    target = Target.model_validate_json(path.read_text())
+    assert target.is_chaos_capable
+
+
 # -- the target's kube context -----------------------------------------------------------
 
 

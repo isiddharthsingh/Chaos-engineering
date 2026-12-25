@@ -4,6 +4,7 @@
   "kind": "kubernetes",
   "environment": "staging",
   "provider": "eks",
+  "kube_context": "arn:aws:eks:us-east-1:123456789012:cluster/staging",
   "allowed_namespaces": ["boutique"],
   "labels": {"team": "platform", "rig": "cloud"},
   "credential": {

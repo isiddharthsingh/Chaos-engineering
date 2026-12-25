@@ -1,0 +1,14 @@
+{
+  "id": "aks-staging",
+  "name": "AKS staging cluster",
+  "kind": "kubernetes",
+  "environment": "staging",
+  "provider": "aks",
+  "kube_context": "aks-staging",
+  "allowed_namespaces": ["boutique"],
+  "labels": {"team": "platform", "rig": "cloud"},
+  "credential": {
+    "service_account": "agent-experimenter",
+    "azure_client_id": "00000000-0000-0000-0000-000000000000"
+  }
+}
