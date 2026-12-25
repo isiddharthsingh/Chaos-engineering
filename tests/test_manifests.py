@@ -64,21 +64,40 @@ def test_no_cluster_admin_binding() -> None:
             assert role != "cluster-admin", f"{path}: binds cluster-admin"
 
 
+def _cluster_roles() -> dict[str, dict]:
+    return {
+        doc["metadata"]["name"]: doc
+        for _, doc in _all_manifests()
+        if doc.get("kind") == "ClusterRole"
+    }
+
+
 def test_experimenter_write_is_namespaced_only() -> None:
     # The experimenter's write grants must come from a namespaced Role bound by a
-    # RoleBinding — never a ClusterRoleBinding. That is the namespace-scope boundary.
+    # RoleBinding — never a ClusterRoleBinding. That is the namespace-scope
+    # boundary. The one cluster-wide binding it may hold is Chaos Mesh's `use`
+    # on physicalmachinechaos (VM groups), which is not a write verb at all.
     saw_role_binding = False
+    roles = _cluster_roles()
     for path, doc in _all_manifests():
         if doc.get("kind") == "ClusterRoleBinding":
             names = {s.get("name") for s in doc.get("subjects", [])}
-            assert "agent-experimenter" not in names, (
-                f"{path}: experimenter must not have a cluster-wide binding"
-            )
+            if "agent-experimenter" in names:
+                rules = roles[doc["roleRef"]["name"]]["rules"]
+                assert rules == [
+                    {
+                        "apiGroups": ["chaos-mesh.org"],
+                        "resources": ["physicalmachinechaos"],
+                        "verbs": ["use"],
+                    }
+                ], f"{path}: experimenter must not have a cluster-wide write binding"
         if doc.get("kind") == "RoleBinding":
             names = {s.get("name") for s in doc.get("subjects", [])}
             if "agent-experimenter" in names:
                 saw_role_binding = True
     assert saw_role_binding, "expected a namespaced RoleBinding for agent-experimenter"
+
+
 def test_machine_fault_grant_ships_with_its_gates() -> None:
     # Gate before grant: the experimenter may create PhysicalMachineChaos only
     # because every chaos admission policy matches that kind, and
