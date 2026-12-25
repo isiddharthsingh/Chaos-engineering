@@ -78,6 +78,22 @@ def test_experimenter_write_is_namespaced_only() -> None:
             if "agent-experimenter" in names:
                 saw_role_binding = True
     assert saw_role_binding, "expected a namespaced RoleBinding for agent-experimenter"
+@pytest.mark.parametrize(
+    "path",
+    sorted([*(KYVERNO_DIR / "chaos").glob("*.yaml"), *(KYVERNO_DIR / "load").glob("*.yaml")]),
+    ids=lambda path: path.stem,
+)
+def test_no_policy_can_refuse_to_stop_a_fault(path: Path) -> None:
+    # A rule that names no operations also matches DELETE, judged against the
+    # object being deleted: it would refuse the rollback of a running fault.
+    policies = [d for d in _docs(path) if d["kind"] == "ClusterPolicy"]
+    assert policies
+    for policy in policies:
+        for rule in policy["spec"]["rules"]:
+            for clause in rule["match"]["any"]:
+                operations = clause["resources"].get("operations")
+                assert operations, f"{rule['name']} names no operations"
+                assert "DELETE" not in operations, rule["name"]
 
 
 def test_replica_cap_matches_engine_config() -> None:

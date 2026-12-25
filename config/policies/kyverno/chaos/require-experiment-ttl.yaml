@@ -30,6 +30,8 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+              # Never DELETE: stopping a fault must not be refusable.
+              operations: ["CREATE", "UPDATE"]
       validate:
         message: >-
           [require-ttl] every chaos experiment must set spec.duration so it
@@ -49,6 +51,7 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+              operations: ["CREATE", "UPDATE"]
       # Only evaluate the ceiling when a duration is present; absence is caught
       # by the rule above.
       preconditions:

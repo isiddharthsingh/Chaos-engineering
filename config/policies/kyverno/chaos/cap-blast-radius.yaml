@@ -34,6 +34,8 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+              # Never DELETE: stopping a fault must not be refusable.
+              operations: ["CREATE", "UPDATE"]
       validate:
         message: >-
           [fault-blast-radius] mode 'all' affects 100% of matched pods; the cap
@@ -56,6 +58,7 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+              operations: ["CREATE", "UPDATE"]
       preconditions:
         any:
           - key: "{{ request.object.spec.mode }}"
