@@ -13,8 +13,10 @@ import pytest
 from pydantic import ValidationError
 
 from chaosagent.domain.actions import FaultSpec
-from chaosagent.domain.enums import FaultType, TargetKind
+from chaosagent.domain.enums import EnvironmentTier, FaultType, TargetKind
+from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.execute.kubernetes import PLURALS
+from chaosagent.experiment import ExperimentState, run_lifecycle
 from chaosagent.faults import (
     VM_ACTIONS,
     UnsupportedFaultError,
@@ -22,6 +24,8 @@ from chaosagent.faults import (
     compose_networkchaos,
     compose_physicalmachinechaos,
 )
+from fakes import FakeClock, FakeExecutor, ScriptedPrometheus
+from lifecycle_rig import LOAD, QUERY, experiment_deps, experiment_spec
 
 #: One valid fault per machine fault type, with the parameter block it needs.
 VM_FAULTS: dict[FaultType, dict[str, Any]] = {
@@ -256,3 +260,87 @@ def test_the_target_kind_picks_the_engine_kind() -> None:
         compose_for_target(
             fault, target_kind=TargetKind.VM_GROUP, namespace="vms", container_names=("app",)
         )
+
+
+# -- the lifecycle: the same state machine drives a VM fault --------------------------
+
+
+VM_TARGET = Target(
+    id="aws-vms",
+    name="Checkout VMs",
+    kind=TargetKind.VM_GROUP,
+    environment=EnvironmentTier.STAGING,
+    provider="aws",
+    allowed_namespaces=["vms"],
+    credential=CredentialRef(service_account="agent-experimenter"),
+)
+
+
+def _vm_spec(**overrides: object) -> Any:
+    fault = {
+        "fault_type": "cpu_stress",
+        "selector": {"app": "checkout"},
+        "ratio": 0.5,
+        "duration_seconds": 60,
+        "stress": {"cpu_workers": 1, "cpu_load_percent": 90},
+    }
+    return experiment_spec(target_id="aws-vms", namespace="vms", fault=fault, **overrides)
+
+
+def _vm_deps(metrics: ScriptedPrometheus, **kwargs: Any) -> Any:
+    deps = experiment_deps(metrics, **kwargs)
+    deps.registry.register(VM_TARGET)
+    return deps
+
+
+def test_a_vm_experiment_runs_the_full_lifecycle_on_a_physicalmachinechaos() -> None:
+    clock = FakeClock()
+    executor = FakeExecutor(clock=clock)
+    run = run_lifecycle(
+        _vm_spec(), _vm_deps(ScriptedPrometheus({QUERY: [3.0]}), clock=clock, executor=executor)
+    )
+    assert run.state is ExperimentState.DONE, run.failure_reason
+    assert [cr["kind"] for cr in executor.dry_runs] == ["PhysicalMachineChaos"]
+    (applied,) = executor.applied
+    assert applied.kind == "PhysicalMachineChaos" and applied.namespace == "vms"
+    assert executor.deleted == [applied]  # rolled back like any fault
+
+
+def test_a_vm_experiment_auto_aborts_on_a_breach() -> None:
+    clock = FakeClock()
+    executor = FakeExecutor(clock=clock)
+    # Baseline holds (3 samples at the default 5s interval / 10s window), then breaks.
+    metrics = ScriptedPrometheus({QUERY: [3.0, 3.0, 3.0, 0.0]})
+    run = run_lifecycle(_vm_spec(), _vm_deps(metrics, clock=clock, executor=executor))
+    assert run.aborted and run.abort_reason is not None
+    assert executor.deleted and executor.deleted[0].kind == "PhysicalMachineChaos"
+
+
+def test_a_vm_experiment_outside_an_opted_in_namespace_is_denied_before_any_write() -> None:
+    executor = FakeExecutor()
+    run = run_lifecycle(
+        _vm_spec(),
+        _vm_deps(ScriptedPrometheus({QUERY: [3.0]}), executor=executor, chaos_enabled=False),
+    )
+    assert run.state is ExperimentState.FAILED
+    assert "require-chaos-namespace" in (run.failure_reason or "")
+    assert executor.dry_runs == [] and executor.applied == []
+
+
+def test_a_pod_only_fault_against_a_vm_group_fails_preflight() -> None:
+    executor = FakeExecutor()
+    spec = experiment_spec(target_id="aws-vms", namespace="vms")  # pod_kill
+    run = run_lifecycle(spec, _vm_deps(ScriptedPrometheus({QUERY: [3.0]}), executor=executor))
+    assert run.state is ExperimentState.FAILED and run.failed_from is ExperimentState.PREFLIGHT
+    assert "cannot run on a VM group" in (run.failure_reason or "")
+    assert executor.applied == []
+
+
+def test_load_during_a_vm_fault_is_refused() -> None:
+    executor = FakeExecutor()
+    run = run_lifecycle(
+        _vm_spec(load=LOAD), _vm_deps(ScriptedPrometheus({QUERY: [3.0]}), executor=executor)
+    )
+    assert run.state is ExperimentState.FAILED
+    assert "remove spec.load" in (run.failure_reason or "")
+    assert executor.dry_runs == []

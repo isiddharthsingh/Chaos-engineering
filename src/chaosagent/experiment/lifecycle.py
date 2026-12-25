@@ -22,7 +22,7 @@ from typing import Any
 from chaosagent.agents.permission import ActionBinding
 from chaosagent.clock import Clock
 from chaosagent.domain.actions import ProposedAction
-from chaosagent.domain.enums import ActionType
+from chaosagent.domain.enums import ActionType, TargetKind
 from chaosagent.execute import AppliedExperiment, ExecutionDenied
 from chaosagent.experiment.run import (
     ExperimentRun,
@@ -31,7 +31,7 @@ from chaosagent.experiment.run import (
     StateTransition,
 )
 from chaosagent.experiment.spec import ExperimentSpec
-from chaosagent.faults import compose_cr
+from chaosagent.faults import compose_for_target
 from chaosagent.load import compose_testrun
 from chaosagent.observe import HypothesisResult, observe_until, sample_window
 from chaosagent.registry import TargetNotFoundError
@@ -153,6 +153,15 @@ def run_lifecycle(
         return _fail(
             run, clock, f"target {spec.target_id!r} is not registered; cannot verify scope"
         )
+    if target.kind is TargetKind.VM_GROUP and spec.load is not None:
+        # k6 load addresses Services in the namespace; a VM group's namespace
+        # holds PhysicalMachine objects, not the workload being loaded.
+        return _fail(
+            run,
+            clock,
+            f"target {target.id!r} is a VM group; load during a fault runs on "
+            "Kubernetes targets only — remove spec.load",
+        )
     try:
         chaos_enabled = deps.namespace_chaos_enabled(spec.namespace)
         # Counting experiments lists chaos CRs as the experimenter SA, whose
@@ -184,8 +193,13 @@ def run_lifecycle(
     if not decision.allowed:
         return _fail(run, clock, f"policy pre-flight denied: {decision.reason()}")
     try:
-        cr = compose_cr(
-            spec.fault, namespace=spec.namespace, container_names=spec.fault.container_names
+        # The registered target decides pods or machines: a Kubernetes target
+        # gets a pod fault, a VM group a PhysicalMachineChaos — same spec.
+        cr = compose_for_target(
+            spec.fault,
+            target_kind=target.kind,
+            namespace=spec.namespace,
+            container_names=spec.fault.container_names,
         )
     except ValueError as exc:  # includes UnsupportedFaultError
         return _fail(run, clock, str(exc))
