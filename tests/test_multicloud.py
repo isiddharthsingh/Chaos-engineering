@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from chaosagent import cli
 from chaosagent.domain.targets import CredentialRef, Target
 from chaosagent.resolve import ContextConflictError, resolve_kube_context
 
@@ -105,3 +106,44 @@ def test_a_context_that_disagrees_with_the_target_is_refused() -> None:
     target = _target(kube_context="gke_proj_us-central1_staging")
     with pytest.raises(ContextConflictError, match="does not reach target 'cluster'"):
         resolve_kube_context(target, "prod-cluster")
+
+
+def _register(tmp_path: Path, **overrides: Any) -> Path:
+    store = tmp_path / "targets.json"
+    target_file = tmp_path / "target.json"
+    target_file.write_text(_target(**overrides).model_dump_json())
+    assert cli.main(["--store", str(store), "register", str(target_file)]) == 0
+    return store
+
+
+@pytest.mark.parametrize(
+    ("command", "runner"),
+    [
+        (["run", "--spec", "s.json"], "run_experiment"),
+        (["suite", "--spec", "s.yaml"], "run_suite_command"),
+        (["scale", "--spec", "s.json"], "run_scale"),
+        (["loadtest", "--spec", "s.json"], "run_loadtest"),
+        (["recommend", "--namespace", "shop", "--workload", "deployment/web"], "run_recommend"),
+    ],
+)
+def test_every_command_runs_against_the_targets_own_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str], runner: str
+) -> None:
+    store = _register(tmp_path, kube_context="aks-staging")
+    seen: list[Any] = []
+    monkeypatch.setattr(cli, runner, lambda settings: seen.append(settings) or 0)
+    assert cli.main(["--store", str(store), *command, "--target", "cluster"]) == 0
+    assert seen[0].context == "aks-staging"
+
+
+def test_the_cli_refuses_a_context_that_does_not_reach_the_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _register(tmp_path, kube_context="aks-staging")
+    monkeypatch.setattr(cli, "run_experiment", lambda settings: pytest.fail("ran"))
+    code = cli.main(
+        ["--store", str(store), "run", "--target", "cluster", "--spec", "s.json",
+         "--context", "aks-prod"]  # fmt: skip
+    )
+    assert code == 2
+    assert "does not reach target 'cluster'" in capsys.readouterr().err

@@ -39,7 +39,7 @@ from chaosagent.loadtest.scenario import render_scenario_configmap
 from chaosagent.output import write_text_file
 from chaosagent.policy import PolicyEngine
 from chaosagent.registry import TargetNotFoundError, TargetRegistry
-from chaosagent.resolve import resolve_action
+from chaosagent.resolve import ContextConflictError, resolve_action, resolve_kube_context
 from chaosagent.server.cli import add_agent_commands
 
 _DEFAULT_STORE = Path.home() / ".chaosagent" / "targets.json"
@@ -47,6 +47,17 @@ _DEFAULT_STORE = Path.home() / ".chaosagent" / "targets.json"
 
 def _registry(args: argparse.Namespace) -> TargetRegistry:
     return TargetRegistry(path=args.store)
+
+
+def _context(args: argparse.Namespace) -> str | None:
+    """``--context``, else the context ``--target`` is registered with. A
+    ``--context`` that disagrees raises :class:`ContextConflictError`."""
+    requested: str | None = args.context
+    try:
+        target = _registry(args).get(args.target)
+    except TargetNotFoundError:
+        return requested  # the runner reports the unregistered target
+    return resolve_kube_context(target, requested)
 
 
 def _cmd_register(args: argparse.Namespace) -> int:
@@ -91,7 +102,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         namespace=args.namespace,
         prometheus_url=args.prom_url,
         kubeconfig=args.kubeconfig,
-        context=args.context,
+        context=_context(args),
         interval_seconds=args.interval,
         baseline_seconds=args.baseline,
         recovery_seconds=args.recovery,
@@ -110,7 +121,7 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         store=args.store,
         prometheus_url=args.prom_url,
         kubeconfig=args.kubeconfig,
-        context=args.context,
+        context=_context(args),
         continue_on_abort=args.continue_on_abort,
         output=args.output,
         policy=args.policy,
@@ -129,7 +140,7 @@ def _cmd_recommend(args: argparse.Namespace) -> int:
         prometheus_url=args.prom_url,
         opencost_url=args.opencost_url,
         kubeconfig=args.kubeconfig,
-        context=args.context,
+        context=_context(args),
         output=args.output,
         policy=args.policy,
     )
@@ -146,7 +157,7 @@ def _cmd_scale(args: argparse.Namespace) -> int:
         model=args.model,
         prometheus_url=args.prom_url,
         kubeconfig=args.kubeconfig,
-        context=args.context,
+        context=_context(args),
         dry_run=args.dry_run,
         output=args.output,
         policy=args.policy,
@@ -166,7 +177,7 @@ def _cmd_loadtest(args: argparse.Namespace) -> int:
         k6_remote_write_url=args.k6_remote_write_url,
         k6_image=args.k6_image,
         kubeconfig=args.kubeconfig,
-        context=args.context,
+        context=_context(args),
         dry_run=args.dry_run,
         output=args.output,
         policy=args.policy,
@@ -245,7 +256,9 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        api = build_experimenter_api(kubeconfig=args.kubeconfig, context=args.context)
+        api = build_experimenter_api(
+            kubeconfig=args.kubeconfig, context=resolve_kube_context(target, args.context)
+        )
     except ImportError:
         print(
             "error: the kubernetes client is required; install the agent extra: "
@@ -452,6 +465,16 @@ def _terminate(signum: int, frame: object) -> None:
     raise SystemExit(128 + signum)
 
 
+def _dispatch(args: argparse.Namespace) -> int:
+    try:
+        return int(args.func(args))
+    except ContextConflictError as exc:
+        # A refusal, like a policy denial: the run would land on a cluster the
+        # target's tier and scope were not registered for.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # SIGTERM (a CI job cancelled, a pod evicted) must unwind the stack the way
@@ -460,9 +483,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         previous = signal.signal(signal.SIGTERM, _terminate)
     except ValueError:  # not the main thread: the embedding program owns signals
-        return int(args.func(args))
+        return _dispatch(args)
     try:
-        return int(args.func(args))
+        return _dispatch(args)
     finally:
         signal.signal(signal.SIGTERM, previous)
 
