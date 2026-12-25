@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -194,6 +195,25 @@ def test_no_fault_can_be_sent_to_another_cluster() -> None:
     assert (condition["operator"], condition["value"]) == ("GreaterThan", 0)
 
 
+def _native(name: str) -> dict[str, Any]:
+    docs = _docs(CONFIG_DIR / "policies" / "native" / "guardrails.yaml")
+    binding = next(
+        d
+        for d in docs
+        if d["kind"] == "ValidatingAdmissionPolicyBinding" and d["spec"]["policyName"] == name
+    )
+    # Bound to the whole cluster, refusing (not just warning).
+    assert binding["spec"] == {"policyName": name, "validationActions": ["Deny"]}
+    policy = next(
+        d
+        for d in docs
+        if d["kind"] == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == name
+    )
+    spec: dict[str, Any] = policy["spec"]
+    assert spec["failurePolicy"] == "Fail"
+    return spec
+
+
 @pytest.mark.parametrize(
     "path",
     sorted([*(KYVERNO_DIR / "chaos").glob("*.yaml"), *(KYVERNO_DIR / "load").glob("*.yaml")]),
@@ -210,6 +230,43 @@ def test_no_policy_can_refuse_to_stop_a_fault(path: Path) -> None:
                 operations = clause["resources"].get("operations")
                 assert operations, f"{rule['name']} names no operations"
                 assert "DELETE" not in operations, rule["name"]
+
+
+def test_the_api_server_itself_enforces_the_fault_guardrails() -> None:
+    # Kyverno publishes an empty rule list for a few seconds when it starts after
+    # a long outage, and the API server then admits everything. These policies
+    # run inside the API server and do not depend on Kyverno at all.
+    config = load_policy_config()
+    spec = _native("chaosagent-fault-guardrails")
+    rules = spec["matchConstraints"]["resourceRules"]
+    # Only creation: a rollback delete, and the controllers' own updates that
+    # undo a fault, must always go through.
+    assert all(rule["operations"] == ["CREATE"] for rule in rules)
+    guarded = {resource for rule in rules for resource in rule["resources"]}
+    gated = {
+        kind.lower() + ("" if kind.endswith("Chaos") else "s")
+        for folder in ("chaos", "load")
+        for path in (KYVERNO_DIR / folder).glob("*.yaml")
+        for doc in _docs(path)
+        for rule in doc["spec"]["rules"]
+        for match in rule["match"]["any"]
+        for kind in match["resources"]["kinds"]
+    }
+    assert guarded == gated, "must cover every kind the Kyverno bundle gates"
+
+    # Anti-drift: the same caps as the engine, the same actions as the composer.
+    variables = {v["name"]: v["expression"] for v in spec["variables"]}
+    assert int(variables["maxPercent"]) == round(config.max_fault_ratio * 100)
+    assert variables["maxDuration"] == f"duration('{config.max_fault_duration_seconds}s')"
+    assert int(variables["maxParallelism"]) == config.max_load_parallelism
+    assert set(re.findall(r"'([a-z-]+)'", variables["machineActions"])) == set(VM_ACTIONS.values())
+    text = " ".join(v["expression"] for v in spec["validations"])
+    for field in (
+        "chaos-enabled", "spec.mode", "spec.value", "spec.duration", "spec.remoteCluster",
+        "spec.address", "selector.namespaces", "selector.physicalMachines", "recoverCmd",
+        ".options", "spec.parallelism",
+    ):  # fmt: skip
+        assert field in text
 
 
 def test_replica_cap_matches_engine_config() -> None:

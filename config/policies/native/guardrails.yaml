@@ -1,0 +1,140 @@
+# The core guardrails, enforced by the API server itself (Kubernetes 1.30+).
+#
+# Why the Kyverno policies are not enough on their own: when Kyverno has not
+# seen a request for about 100 seconds (its pods were all down, or kept
+# crashing) and starts again, it first publishes an empty rule list, so that a
+# broken Kyverno cannot lock up a cluster. For those seconds the API server asks
+# it about nothing and admits everything. Seen live on Kyverno 1.13.4.
+#
+# A ValidatingAdmissionPolicy runs inside the API server, so it has no pod to
+# restart and no list to lose. These two repeat the limits of
+# config/policies/kyverno; both must agree before anything is admitted. The caps
+# live in config/policies/engine.yaml, and tests/test_manifests.py fails if the
+# copies here drift from it, from the Kyverno policies or from the composers.
+#
+# (Asking "is Kyverno enforcing right now?" from a policy was tried instead. It
+# leaks: the API server can read the new list a moment before its webhooks do.)
+#
+# Only creation of a fault is matched: deleting one, and the updates Chaos Mesh
+# makes to undo one, always go through.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: chaosagent-fault-guardrails
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      # Every fault kind, not only those the agent may create: it may create
+      # Schedules and Workflows, and those can contain any of them.
+      - apiGroups: ["chaos-mesh.org"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources:
+          - podchaos
+          - networkchaos
+          - stresschaos
+          - iochaos
+          - dnschaos
+          - httpchaos
+          - timechaos
+          - physicalmachinechaos
+          - jvmchaos
+          - kernelchaos
+          - blockchaos
+          - awschaos
+          - azurechaos
+          - gcpchaos
+      - apiGroups: ["litmuschaos.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["chaosengines"]
+      - apiGroups: ["k6.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["testruns"]
+  matchConditions:
+    # Load tests other people run in this cluster are not ours to judge.
+    - name: load-tests-of-the-agent-only
+      expression: >-
+        request.resource.group != 'k6.io' ||
+        request.userInfo.username == 'system:serviceaccount:chaos-agent-system:agent-experimenter'
+  variables:
+    - name: maxPercent
+      expression: "50"
+    - name: maxDuration
+      expression: "duration('900s')"
+    - name: maxParallelism
+      expression: "10"
+    - name: machineActions
+      expression: >-
+        ['stress-cpu', 'stress-mem', 'network-delay', 'network-loss', 'network-partition', 'process']
+    - name: isFault
+      expression: "request.resource.group == 'chaos-mesh.org'"
+    - name: isMachineFault
+      expression: "variables.isFault && request.resource.resource == 'physicalmachinechaos'"
+    # Cloud faults have no mode, and some (a restart) have no duration.
+    - name: isCloudFault
+      expression: "request.resource.resource in ['awschaos', 'azurechaos', 'gcpchaos']"
+  validations:
+    - expression: >-
+        has(namespaceObject.metadata.labels) &&
+        'chaos-enabled' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['chaos-enabled'] == 'true'
+      message: >-
+        [require-chaos-namespace] this namespace is not labelled
+        chaos-enabled=true; faults and load are refused.
+    - expression: "!variables.isFault || !has(object.spec.mode) || object.spec.mode != 'all'"
+      message: "[fault-blast-radius] mode 'all' affects every match; the cap is 50%."
+    - expression: >-
+        !variables.isFault || !has(object.spec.mode) ||
+        !(object.spec.mode in ['fixed-percent', 'random-max-percent']) ||
+        (has(object.spec.value) && int(object.spec.value) <= variables.maxPercent)
+      message: "[fault-blast-radius] spec.value exceeds the 50% blast-radius cap."
+    - expression: "!variables.isFault || variables.isCloudFault || has(object.spec.duration)"
+      message: "[require-ttl] a fault must set spec.duration, so that it undoes itself."
+    - expression: >-
+        !variables.isFault || variables.isCloudFault || !has(object.spec.duration) ||
+        duration(object.spec.duration) <= variables.maxDuration
+      message: "[fault-duration-cap] spec.duration exceeds the 900s self-revert ceiling."
+    - expression: >-
+        !variables.isFault || !has(object.spec.remoteCluster) || object.spec.remoteCluster == ''
+      message: "[require-local-cluster] spec.remoteCluster would run this fault in another cluster."
+    - expression: >-
+        !variables.isMachineFault || (
+          (!has(object.spec.address) || size(object.spec.address) == 0) &&
+          has(object.spec.selector) && has(object.spec.selector.namespaces) &&
+          size(object.spec.selector.namespaces) > 0 &&
+          object.spec.selector.namespaces.all(n, n == request.namespace) &&
+          (!has(object.spec.selector.physicalMachines) ||
+            size(object.spec.selector.physicalMachines) == 0))
+      message: >-
+        [require-registered-machines] a machine fault may only select, by
+        label, machines registered in its own namespace.
+    - expression: "!variables.isMachineFault || object.spec.action in variables.machineActions"
+      message: "[require-registered-machines] spec.action is not a machine fault chaosagent runs."
+    - expression: >-
+        !variables.isMachineFault || (
+          (!has(object.spec.process) || !has(object.spec.process.recoverCmd) ||
+            object.spec.process.recoverCmd == '') &&
+          ['stress-cpu', 'stress-mem'].all(a, !(a in object.spec) ||
+            !has(object.spec[a].options) || size(object.spec[a].options) == 0))
+      message: >-
+        [require-registered-machines] process.recoverCmd and stress-*.options
+        would run a command or raw flags as root on the machine.
+    - expression: >-
+        request.resource.group != 'k6.io' || !has(object.spec.parallelism) ||
+        object.spec.parallelism <= variables.maxParallelism
+      message: "[load-cap] TestRun parallelism exceeds the cap of 10 runner pods."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: chaosagent-fault-guardrails
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+spec:
+  policyName: chaosagent-fault-guardrails
+  validationActions: ["Deny"]
