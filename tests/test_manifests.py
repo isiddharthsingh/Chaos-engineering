@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from chaosagent.config import load_policy_config
+from chaosagent.faults import VM_ACTIONS
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 RBAC_DIR = CONFIG_DIR / "rbac"
@@ -78,6 +79,78 @@ def test_experimenter_write_is_namespaced_only() -> None:
             if "agent-experimenter" in names:
                 saw_role_binding = True
     assert saw_role_binding, "expected a namespaced RoleBinding for agent-experimenter"
+def test_machine_fault_grant_ships_with_its_gates() -> None:
+    # Gate before grant: the experimenter may create PhysicalMachineChaos only
+    # because every chaos admission policy matches that kind, and
+    # require-registered-machines confines it to machines registered in the
+    # fault's own namespace (no raw chaosd addresses, no other namespaces).
+    role = next(
+        d for d in _docs(RBAC_DIR / "02-experimenter-role.yaml") if d["kind"] == "Role"
+    )
+    granted = {r for rule in role["rules"] for r in rule.get("resources", [])}
+    assert "physicalmachinechaos" in granted
+    assert "physicalmachines" not in granted, "the agent must not register machines itself"
+    for name in ("require-chaos-namespace", "cap-blast-radius", "require-experiment-ttl"):
+        policy = next(
+            d for d in _docs(KYVERNO_DIR / "chaos" / f"{name}.yaml") if d["kind"] == "ClusterPolicy"
+        )
+        for rule in policy["spec"]["rules"]:
+            kinds = rule["match"]["any"][0]["resources"]["kinds"]
+            assert "PhysicalMachineChaos" in kinds, f"{name}/{rule['name']} must match VM faults"
+    machines = next(
+        d
+        for d in _docs(KYVERNO_DIR / "chaos" / "require-registered-machines.yaml")
+        if d["kind"] == "ClusterPolicy"
+    )
+    rules = {rule["name"]: rule for rule in machines["spec"]["rules"]}
+    assert set(rules) == {
+        "no-direct-chaosd-addresses",
+        "machines-in-own-namespace-only",
+        "allowed-machine-actions-only",
+        "no-commands-or-raw-options",
+    }
+    conditions = {}
+    for name, rule in rules.items():
+        # Unscoped on purpose: the agent may create Schedules and Workflows, and
+        # Chaos Mesh's own identity creates the machine fault inside those.
+        assert rule["match"] == {
+            "any": [
+                {
+                    "resources": {
+                        "kinds": ["PhysicalMachineChaos"],
+                        "operations": ["CREATE", "UPDATE"],
+                    }
+                }
+            ]
+        }
+        assert "exclude" not in rule
+        conditions[name] = rule["validate"]["deny"]["conditions"]["any"]
+
+    def refuses_any(rule: str, field: str) -> bool:
+        return any(
+            f"length(request.object.spec.{field} ||" in c["key"]
+            and c["operator"] == "GreaterThan"
+            and c["value"] == 0
+            for c in conditions[rule]
+        )
+
+    # Every way a CR can name a machine outside its own namespace.
+    assert refuses_any("no-direct-chaosd-addresses", "address")
+    assert refuses_any("machines-in-own-namespace-only", "selector.physicalMachines")
+    assert any(
+        c["operator"] == "AnyNotIn" and c["value"] == ["{{ request.namespace }}"]
+        for c in conditions["machines-in-own-namespace-only"]
+    )
+    # chaosd runs as root: nothing may hand it a command or raw stress-ng flags.
+    assert refuses_any("no-commands-or-raw-options", "process.recoverCmd")
+    assert refuses_any("no-commands-or-raw-options", '"stress-cpu".options')
+    assert refuses_any("no-commands-or-raw-options", '"stress-mem".options')
+    # Anti-drift: admission allows exactly the actions the composer can emit.
+    (action,) = conditions["allowed-machine-actions-only"]
+    assert action["operator"] == "AnyNotIn"
+    assert sorted(action["value"]) == sorted(VM_ACTIONS.values())
+
+
 @pytest.mark.parametrize(
     "path",
     sorted([*(KYVERNO_DIR / "chaos").glob("*.yaml"), *(KYVERNO_DIR / "load").glob("*.yaml")]),
