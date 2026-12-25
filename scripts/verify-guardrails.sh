@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Live verification of the in-cluster guardrail spine against the kind rig.
 #
-# Asserts, against a REAL API server + Kyverno admission webhook:
+# Asserts, against a REAL API server, its built-in admission policies
+# (config/policies/native/) and the Kyverno admission webhook. The built-in ones
+# are evaluated first, so a denial usually carries their message:
 #   1. a Deployment scale of >50% by the agent in a chaos-enabled namespace is
 #      DENIED (as the experimenter SA — the identity every executor impersonates),
 #   2. an agent scale within the +/-50% cap is ALLOWED, and the cap binds NOBODY
@@ -53,7 +55,7 @@ fi
 if kubectl -n "${NS}" scale deploy/"${DEP}" --replicas=0 --as="${EXP}" 2>/tmp/deny.txt; then
   fail "scale 6->0 as the experimenter should be DENIED but was allowed"
 else
-  grep -q "\[replica-cap\] replica change" /tmp/deny.txt \
+  grep -q "\[replica-cap\]" /tmp/deny.txt \
     && pass "scale 6->0 (-100%) as the experimenter denied by replica-cap" \
     || fail "denied, but not cleanly by our policy: $(cat /tmp/deny.txt)"
 fi
@@ -240,10 +242,12 @@ if kubectl get crd chaosengines.litmuschaos.io >/dev/null 2>&1 \
   echo ">> [litmus] admission gating on ChaosEngine resources"
   if litmus_engine litmus-a unlabelled | kubectl apply -f - >/dev/null 2>/tmp/kc.txt; then
     kubectl -n unlabelled delete chaosengine litmus-a >/dev/null 2>&1 || true
-    fail "litmus-a should be DENIED by require-chaos-namespace-litmus"
+    fail "litmus-a should be DENIED by require-chaos-namespace"
   else
-    grep -q "require-chaos-namespace-litmus" /tmp/kc.txt \
-      && pass "litmus-a denied by require-chaos-namespace-litmus" \
+    # The built-in policy answers first and names the engine's rule, not the
+    # Kyverno policy.
+    grep -q "\[require-chaos-namespace" /tmp/kc.txt \
+      && pass "litmus-a denied by require-chaos-namespace" \
       || fail "litmus-a denied, but not by our policy: $(cat /tmp/kc.txt)"
   fi
   if litmus_engine litmus-ok boutique | kubectl apply -f - >/dev/null 2>/tmp/kc.txt; then
