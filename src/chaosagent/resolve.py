@@ -27,3 +27,27 @@ def resolve_action(action: ProposedAction, target: Target) -> ProposedAction:
             "target_allowed_namespaces": tuple(target.allowed_namespaces),
         }
     )
+
+
+class ContextConflictError(ValueError):
+    """An explicit kubeconfig context disagrees with the target's registered one."""
+
+
+def resolve_kube_context(target: Target, requested: str | None) -> str | None:
+    """The kubeconfig context a run against ``target`` must use.
+
+    The registered context is the default, so ``--target`` alone reaches the
+    right cluster on any cloud. An explicit context that names a *different*
+    one is refused rather than obeyed: the target's tier and namespace scope
+    were registered for its own cluster, and must not be applied to another.
+    """
+    conflicting = target.kube_context is not None and requested not in (
+        None,
+        target.kube_context,
+    )
+    if conflicting:
+        raise ContextConflictError(
+            f"--context {requested!r} does not reach target {target.id!r}, which is "
+            f"registered with context {target.kube_context!r}"
+        )
+    return requested if requested is not None else target.kube_context

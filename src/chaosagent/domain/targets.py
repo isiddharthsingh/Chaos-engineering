@@ -131,6 +131,12 @@ class Target(BaseModel):
             "vm_group: aws | azure | gcp | onprem; cloud_account: aws | azure | gcp"
         ),
     )
+    #: The kubeconfig context that reaches this target's cluster — for a VM
+    #: group, the cluster holding its PhysicalMachine objects. With it set, the
+    #: CLI uses it whenever this target is named, and refuses a ``--context``
+    #: that disagrees, so a run can never land on a cluster other than the one
+    #: registered with this target's tier and scope.
+    kube_context: str | None = Field(default=None, min_length=1)
     #: For Kubernetes targets, the namespaces the agent is scoped to. Empty means
     #: "not yet scoped" — chaos actions are refused until a scope is set.
     allowed_namespaces: list[str] = Field(default_factory=list)

@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from chaosagent.domain.targets import CredentialRef, Target
+from chaosagent.resolve import ContextConflictError, resolve_kube_context
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -85,3 +86,22 @@ def test_each_cloud_names_its_own_workload_identity() -> None:
 def test_cloud_identities_are_references_not_keys(credential: dict[str, str]) -> None:
     with pytest.raises(ValidationError):
         CredentialRef(service_account="agent-experimenter", **credential)
+
+
+# -- the target's kube context -----------------------------------------------------------
+
+
+def test_the_registered_context_is_the_default() -> None:
+    target = _target(kube_context="gke_proj_us-central1_staging")
+    assert resolve_kube_context(target, None) == "gke_proj_us-central1_staging"
+    assert resolve_kube_context(target, "gke_proj_us-central1_staging") == (
+        "gke_proj_us-central1_staging"
+    )
+    assert resolve_kube_context(_target(), "anything") == "anything"
+    assert resolve_kube_context(_target(), None) is None
+
+
+def test_a_context_that_disagrees_with_the_target_is_refused() -> None:
+    target = _target(kube_context="gke_proj_us-central1_staging")
+    with pytest.raises(ContextConflictError, match="does not reach target 'cluster'"):
+        resolve_kube_context(target, "prod-cluster")
