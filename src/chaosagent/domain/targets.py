@@ -4,13 +4,44 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from chaosagent.domain.enums import EnvironmentTier, TargetKind
 
 # \Z (not $) anchors the true end of string; $ would also match just before a
 # trailing newline, letting "payments\n" through as a valid DNS label.
 _SLUG_RE = re.compile(r"\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+#: The providers each target kind may name. "unknown" stays valid everywhere:
+#: it is the default, and what ``PROVIDER_FROM_RECORD`` falls back to.
+PROVIDERS: dict[TargetKind, tuple[str, ...]] = {
+    TargetKind.KUBERNETES: ("eks", "aks", "gke", "kind", "onprem", "unknown"),
+    TargetKind.VM_GROUP: ("aws", "azure", "gcp", "onprem", "unknown"),
+    TargetKind.CLOUD_ACCOUNT: ("aws", "azure", "gcp", "unknown"),
+}
+
+#: Validation context for a target some earlier version wrote: a registry file,
+#: or an older agent's description of itself. The provider used to be free text,
+#: so one that does not fit is read as "unknown" instead of refusing the record.
+PROVIDER_FROM_RECORD = {"provider_from_record": True}
+
+#: provider -> the cloud whose workload identity it uses.
+_CLOUD_OF: dict[str, str] = {
+    "eks": "aws",
+    "aws": "aws",
+    "aks": "azure",
+    "azure": "azure",
+    "gke": "gcp",
+    "gcp": "gcp",
+}
+
 _GCP_SERVICE_ACCOUNT_RE = re.compile(
     r"\A[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com\Z"
 )
@@ -49,6 +80,7 @@ class CredentialRef(BaseModel):
         if value and value.lower().startswith(("akia", "asia")):
             raise ValueError("iam_role_arn looks like an access key, not a role ARN")
         return value
+
     @field_validator("gcp_service_account")
     @classmethod
     def _valid_gcp_service_account(cls, value: str | None) -> str | None:
@@ -68,6 +100,16 @@ class CredentialRef(BaseModel):
             )
         return value
 
+    @property
+    def clouds(self) -> set[str]:
+        """The clouds whose workload identity this reference names."""
+        named = {
+            "aws": self.iam_role_arn,
+            "gcp": self.gcp_service_account,
+            "azure": self.azure_client_id,
+        }
+        return {cloud for cloud, value in named.items() if value}
+
 
 class Target(BaseModel):
     """A registered piece of infrastructure an agent may act against.
@@ -84,7 +126,10 @@ class Target(BaseModel):
     environment: EnvironmentTier
     provider: str = Field(
         default="unknown",
-        description="eks | aks | gke | kind | onprem | aws | gcp | azure",
+        description=(
+            "kubernetes: eks | aks | gke | kind | onprem; "
+            "vm_group: aws | azure | gcp | onprem; cloud_account: aws | azure | gcp"
+        ),
     )
     #: For Kubernetes targets, the namespaces the agent is scoped to. Empty means
     #: "not yet scoped" — chaos actions are refused until a scope is set.
@@ -109,6 +154,29 @@ class Target(BaseModel):
             if not _SLUG_RE.match(ns):
                 raise ValueError(f"namespace {ns!r} is not a valid DNS label")
         return value
+
+    @model_validator(mode="after")
+    def _provider_fits_kind(self, info: ValidationInfo) -> Target:
+        allowed = PROVIDERS[self.kind]
+        cloud = _CLOUD_OF.get(self.provider)
+        foreign = sorted(self.credential.clouds - {cloud}) if cloud else []
+        if (info.context or {}).get("provider_from_record"):
+            if self.provider not in allowed or foreign:
+                self.provider = "unknown"
+            return self
+        if self.provider not in allowed:
+            raise ValueError(
+                f"provider {self.provider!r} is not valid for a {self.kind.value} target; "
+                f"use one of: {', '.join(allowed)}"
+            )
+        if foreign:
+            # An EKS target holding a GKE service account is a copy-paste
+            # mistake, and it would hand the wrong identity to the wrong cloud.
+            raise ValueError(
+                f"a {self.provider} target cannot carry a {', '.join(foreign)} "
+                "workload identity in its credential"
+            )
+        return self
 
     @property
     def is_chaos_capable(self) -> bool:
