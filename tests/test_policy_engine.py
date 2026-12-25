@@ -217,17 +217,32 @@ def test_namespace_scope_allows_in_scope() -> None:
     assert PolicyEngine().evaluate(action).allowed is True
 
 
-def test_non_k8s_target_is_exempt_from_namespace_scope() -> None:
-    # A VM-group right-size has no namespace and must not be denied for lacking one.
+def test_non_namespaced_target_is_exempt_from_namespace_scope() -> None:
+    # A cloud-account right-size has no namespace and must not be denied for lacking one.
     action = ProposedAction(
         action_type=ActionType.RIGHT_SIZE,
-        target_id="vm-fleet",
+        target_id="cloud-acct",
         environment=EnvironmentTier.DEV,
-        target_kind=TargetKind.VM_GROUP,
+        target_kind=TargetKind.CLOUD_ACCOUNT,
         namespace=None,
         replica_change=ReplicaChange(current=4, desired=5),
     )
     assert PolicyEngine().evaluate(action).allowed is True
+
+
+def test_vm_group_actions_are_namespaced() -> None:
+    # A VM group's machines are PhysicalMachine objects in one namespace: a VM
+    # fault must name it, and the namespace gates apply exactly as for pods.
+    unscoped = _inject(namespace=None, target_kind=TargetKind.VM_GROUP)
+    assert "require-namespace-scope" in _rules(unscoped)
+    outside = _inject(
+        namespace="vms", target_kind=TargetKind.VM_GROUP, target_allowed_namespaces=("other",)
+    )
+    assert "namespace-scope" in _rules(outside)
+    unlabelled = _inject(
+        namespace="vms", target_kind=TargetKind.VM_GROUP, namespace_chaos_enabled=False
+    )
+    assert "require-chaos-namespace" in _rules(unlabelled)
 
 
 def _load(**overrides: object) -> ProposedAction:

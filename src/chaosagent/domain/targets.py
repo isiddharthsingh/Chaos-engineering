@@ -137,8 +137,10 @@ class Target(BaseModel):
     #: that disagrees, so a run can never land on a cluster other than the one
     #: registered with this target's tier and scope.
     kube_context: str | None = Field(default=None, min_length=1)
-    #: For Kubernetes targets, the namespaces the agent is scoped to. Empty means
-    #: "not yet scoped" — chaos actions are refused until a scope is set.
+    #: The namespaces the agent is scoped to: for a Kubernetes target where its
+    #: workloads run, for a VM group where its PhysicalMachine objects are
+    #: registered. Empty means "not yet scoped" — chaos actions are refused
+    #: until a scope is set.
     allowed_namespaces: list[str] = Field(default_factory=list)
     #: Free-form labels used by policy/scoping (e.g. team, cost-center).
     labels: dict[str, str] = Field(default_factory=dict)
@@ -189,10 +191,10 @@ class Target(BaseModel):
         """Whether this target may host destructive experiments at all.
 
         prod is never chaos-capable through an autonomous credential; a scoped,
-        time-boxed human escalation is required (Phase 4). A K8s target with no
-        namespace scope is also not chaos-capable yet.
+        time-boxed human escalation is required (Phase 4). A Kubernetes target
+        or VM group with no namespace scope is also not chaos-capable yet.
         """
         if not self.environment.is_autonomous:
             return False
-        unscoped_k8s = self.kind is TargetKind.KUBERNETES and not self.allowed_namespaces
-        return not unscoped_k8s
+        unscoped = self.kind.is_namespaced and not self.allowed_namespaces
+        return not unscoped

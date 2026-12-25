@@ -95,6 +95,11 @@ def test_every_example_target_is_valid(path: Path) -> None:
     assert target.is_chaos_capable
 
 
+def test_a_vm_group_needs_a_namespace_scope_to_be_chaos_capable() -> None:
+    assert not _target(kind="vm_group", provider="aws", allowed_namespaces=[]).is_chaos_capable
+    assert _target(kind="vm_group", provider="aws", allowed_namespaces=["vms"]).is_chaos_capable
+
+
 # -- the target's kube context -----------------------------------------------------------
 
 

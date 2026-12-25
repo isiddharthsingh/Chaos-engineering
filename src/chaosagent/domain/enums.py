@@ -24,11 +24,22 @@ class EnvironmentTier(StrEnum):
 
 
 class TargetKind(StrEnum):
-    """What kind of infrastructure a registered target represents."""
+    """What kind of infrastructure a registered target represents.
+
+    A ``vm_group`` is a set of virtual or physical machines running ``chaosd``,
+    registered as Chaos Mesh ``PhysicalMachine`` objects in one namespace of a
+    cluster. That namespace is the group's scope, exactly as a namespace is a
+    Kubernetes target's scope, so VM faults go through the same guardrails.
+    """
 
     KUBERNETES = "kubernetes"
     CLOUD_ACCOUNT = "cloud_account"
     VM_GROUP = "vm_group"
+
+    @property
+    def is_namespaced(self) -> bool:
+        """Whether the target's state-changing actions land in a namespace."""
+        return self is not TargetKind.CLOUD_ACCOUNT
 
 
 class ActionType(StrEnum):
