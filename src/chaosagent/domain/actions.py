@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from chaosagent.domain.enums import ActionType, EnvironmentTier, FaultType, TargetKind
 from chaosagent.domain.targets import _SLUG_RE
+
+#: A Linux network interface name (IFNAMSIZ is 16 bytes including the NUL).
+_DEVICE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,14}\Z")
+#: An RFC 1123 hostname.
+_HOSTNAME_RE = re.compile(
+    r"\A(?=.{1,253}\Z)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
+)
+#: The widest CIDR block a VM network fault may name. A wider one (0.0.0.0/1) is
+#: "all traffic" in all but name.
+_MIN_DESTINATION_PREFIX = 8
 
 
 class WorkloadRef(BaseModel):
@@ -95,6 +108,50 @@ class NetworkFault(BaseModel):
     correlation_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     #: -> spec.direction (traffic direction relative to the selected pods).
     direction: Literal["to", "from", "both"] = "to"
+    #: VM targets only: the network interface the fault is applied to (chaosd
+    #: ``device``, e.g. "eth0" or "ens5").
+    device: str | None = None
+    #: VM targets only: the one host the fault affects traffic to — an IPv4
+    #: address, an IPv4 CIDR block (/8 or narrower) or a hostname. Required on
+    #: VMs: a fault on all of a machine's traffic would also cut the controller
+    #: off from the chaosd that has to undo it.
+    destination: str | None = None
+
+    @field_validator("device")
+    @classmethod
+    def _valid_device(cls, value: str | None) -> str | None:
+        if value is not None and not _DEVICE_RE.match(value):
+            raise ValueError(f"device {value!r} is not a network interface name")
+        return value
+
+    @field_validator("destination")
+    @classmethod
+    def _valid_destination(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            # No hostname ends in a number: "10.0.0.300" is a mistyped address,
+            # and would fail only once the fault reached the machine.
+            if not _HOSTNAME_RE.match(value) or value.rpartition(".")[2].isdigit():
+                raise ValueError(
+                    f"destination {value!r} is not an IPv4 address, CIDR block or hostname"
+                ) from None
+            return value
+        if network.version != 4:
+            # chaosd matches the destination with iptables and an IPv4 ipset.
+            raise ValueError(
+                f"destination {value!r} is IPv6; faults on VMs affect IPv4 traffic only"
+            )
+        if network.prefixlen < _MIN_DESTINATION_PREFIX:
+            # 0.0.0.0/0 is "all traffic", which is what a destination prevents.
+            raise ValueError(
+                f"destination {value!r} covers too many addresses; "
+                f"name one host, or a block of /{_MIN_DESTINATION_PREFIX} or narrower"
+            )
+        # chaosd reads a block only as address/prefix, never as address/netmask.
+        return str(network) if "/" in value else value
 
 
 class StressFault(BaseModel):

@@ -59,6 +59,13 @@ def compose_networkchaos(
             f"{fault.fault_type.value} maps to NetworkChaos action {action!r}, "
             f"but the network block says {fault.network.action!r}"
         )
+    if fault.network.device is not None or fault.network.destination is not None:
+        # Machine-only knobs: a pod fault cannot honour them, and dropping them
+        # would apply the fault more widely than the spec declares.
+        raise ValueError(
+            "network.device and network.destination apply to VM-group targets only; "
+            "remove them for a pod fault"
+        )
     if fault.network.direction != "to":
         # Chaos Mesh requires spec.target for 'from'/'both'; without it the CR is
         # refused by the engine webhook (or half-applied). Refuse rather than
