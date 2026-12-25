@@ -9,7 +9,8 @@ from chaosagent.domain.enums import ActionType, TargetKind
 from chaosagent.domain.policy import PolicyConfig, PolicyDecision, Violation
 
 # Target kinds that have no namespace concept; namespace rules do not apply.
-_NON_NAMESPACED_KINDS = (TargetKind.CLOUD_ACCOUNT, TargetKind.VM_GROUP)
+# A VM group is namespaced: its machines are PhysicalMachine objects in one.
+_NON_NAMESPACED_KINDS = tuple(kind for kind in TargetKind if not kind.is_namespaced)
 
 # A rule maps (action, config) -> the violations it found (possibly none).
 Rule = Callable[[ProposedAction, PolicyConfig], Iterable[Violation]]
@@ -48,9 +49,9 @@ def _require_chaos_namespace(action: ProposedAction, config: PolicyConfig) -> It
 
 
 def _require_namespace_scope(action: ProposedAction, config: PolicyConfig) -> Iterable[Violation]:
-    """Any state-changing Kubernetes action must name the namespace it lands in,
-    so it can be scoped and audited. Non-namespaced targets (cloud accounts, VM
-    groups) are exempt — they have no namespace."""
+    """Any state-changing Kubernetes or VM-group action must name the namespace
+    it lands in, so it can be scoped and audited. Cloud accounts are exempt —
+    they have no namespace."""
     if not action.action_type.is_state_changing:
         return
     if action.target_kind in _NON_NAMESPACED_KINDS:

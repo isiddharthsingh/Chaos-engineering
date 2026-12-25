@@ -24,6 +24,8 @@ spec:
           - resources:
               kinds:
                 - TestRun
+              # Never DELETE: stopping a load must not be refusable.
+              operations: ["CREATE", "UPDATE"]
       context:
         - name: ns
           apiCall:

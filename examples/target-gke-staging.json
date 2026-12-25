@@ -1,0 +1,14 @@
+{
+  "id": "gke-staging",
+  "name": "GKE staging cluster",
+  "kind": "kubernetes",
+  "environment": "staging",
+  "provider": "gke",
+  "kube_context": "gke_my-project_us-central1_staging",
+  "allowed_namespaces": ["boutique"],
+  "labels": {"team": "platform", "rig": "cloud"},
+  "credential": {
+    "service_account": "agent-experimenter",
+    "gcp_service_account": "chaosagent@my-project.iam.gserviceaccount.com"
+  }
+}

@@ -280,10 +280,12 @@ def test_info_describes_scope_and_holds_no_secret() -> None:
     assert info["target"] == {
         "id": "kind-local",
         "name": "Local kind rig",
+        "kind": "kubernetes",
         "environment": "dev",
         "provider": "unknown",
         "namespaces": ["boutique"],
     }
+    assert info["machines"] is None
     assert info["kinds"] == ["experiment", "loadtest", "capacity"]
     assert info["k6_metrics_exported"] is True
     # The caps runs here are judged by, so `agent plan` can design inside them.

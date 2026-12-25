@@ -4,6 +4,7 @@
   "kind": "kubernetes",
   "environment": "dev",
   "provider": "kind",
+  "kube_context": "kind-chaosagent",
   "allowed_namespaces": ["boutique"],
   "labels": {"team": "platform", "rig": "local"},
   "credential": {"service_account": "agent-experimenter"}

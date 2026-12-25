@@ -37,6 +37,8 @@ PLURALS: dict[str, str] = {
     "IOChaos": "iochaos",
     "DNSChaos": "dnschaos",
     "TimeChaos": "timechaos",
+    # VM-group faults: chaosd on machines registered as PhysicalMachine objects.
+    "PhysicalMachineChaos": "physicalmachinechaos",
 }
 K6_PLURALS: dict[str, str] = {"TestRun": "testruns"}
 

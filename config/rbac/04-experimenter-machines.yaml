@@ -1,0 +1,38 @@
+# Experimenter tier, VM groups: the one cluster-wide grant, and it writes nothing.
+#
+# Chaos Mesh 2.8.10+ (security mode, the chart default) admits a
+# PhysicalMachineChaos only from a user holding cluster-wide `use` on
+# physicalmachinechaos, because chaosd endpoints are not namespaced. `use` is
+# not a Kubernetes write verb: it creates, changes and deletes nothing. Creating
+# the fault still takes the namespaced Role in 02-experimenter-role.yaml, so the
+# experimenter can still only act in namespaces where that Role is applied, and
+# Kyverno (require-chaos-namespace + require-registered-machines) still confines
+# each fault to machines registered in its own opted-in namespace.
+#
+# Apply this only where VM groups are used; pod faults do not need it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: chaos-agent-experimenter-machines
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+    chaosagent.dev/capability-tier: experimenter
+rules:
+  - apiGroups: ["chaos-mesh.org"]
+    resources: ["physicalmachinechaos"]
+    verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: chaos-agent-experimenter-machines
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: chaos-agent-experimenter-machines
+subjects:
+  - kind: ServiceAccount
+    name: agent-experimenter
+    namespace: chaos-agent-system

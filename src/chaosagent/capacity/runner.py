@@ -41,6 +41,7 @@ from chaosagent.capacity.signals import (
 from chaosagent.capacity.spec import CapacitySpec, WorkloadRef
 from chaosagent.clock import Clock, SystemClock
 from chaosagent.config import load_policy_config
+from chaosagent.domain.enums import TargetKind
 from chaosagent.domain.targets import _SLUG_RE
 from chaosagent.execute import ScaleExecutor, build_scale_api
 from chaosagent.observe import (
@@ -210,9 +211,15 @@ def run_recommend(settings: CapacitySettings, deps: RecommendDeps | None = None)
         )
     try:
         try:
-            deps.registry.get(settings.target_id)
+            target = deps.registry.get(settings.target_id)
         except TargetNotFoundError:
             _error(f"target {settings.target_id!r} is not registered; cannot verify scope")
+            return 1
+        if target.kind is not TargetKind.KUBERNETES:
+            _error(
+                f"target {target.id!r} is a {target.kind.value} target; recommendations "
+                "are for Kubernetes workloads only"
+            )
             return 1
         vpa = deps.vpa_reader(settings.namespace, ref) if deps.vpa_reader is not None else ()
         try:

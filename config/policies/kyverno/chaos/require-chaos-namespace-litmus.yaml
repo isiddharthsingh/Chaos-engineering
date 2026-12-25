@@ -27,6 +27,8 @@ spec:
           - resources:
               kinds:
                 - ChaosEngine
+              # Never DELETE: stopping a fault must not be refusable.
+              operations: ["CREATE", "UPDATE"]
       context:
         - name: ns
           apiCall:

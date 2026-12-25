@@ -239,7 +239,8 @@ def _suggest(run: ExperimentRun, verdicts: tuple[HypothesisVerdict, ...]) -> tup
                 id="investigate-recovery",
                 text=(
                     "The steady state had not returned by the end of the recovery window; "
-                    "investigate readiness probes, startup time, and pending pods."
+                    "investigate health checks, startup time, and pods or services still "
+                    "pending."
                 ),
             )
         )
@@ -249,7 +250,8 @@ def _suggest(run: ExperimentRun, verdicts: tuple[HypothesisVerdict, ...]) -> tup
                 id="add-retries-timeouts",
                 text=(
                     "The SLO held only part of the time under fault; add client retries "
-                    "with timeouts/budgets so brief pod loss does not surface to callers."
+                    "with timeouts/budgets so briefly losing a pod or machine does not "
+                    "surface to callers."
                 ),
             )
         )

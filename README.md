@@ -47,7 +47,7 @@ an autonomous credential** — not a prompt rule, a credential boundary.
 | `src/chaosagent/registry` | Target inventory (env tiers, scope labels, credential refs) |
 | `src/chaosagent/policy` | Deterministic pre-flight policy engine (the "second signer") |
 | `src/chaosagent/agents` | MCP wiring, permission gate + action binding, observer harness, and the planner that turns plain English into an experiment, load-test or capacity spec |
-| `src/chaosagent/faults` | FaultSpec -> Chaos Mesh CR composers; `compose_cr` dispatches every fault family (Kyverno-compatible by construction) |
+| `src/chaosagent/faults` | FaultSpec -> Chaos Mesh CR composers; `compose_for_target` picks a pod CR for a cluster or a `PhysicalMachineChaos` for a VM group (Kyverno-compatible by construction) |
 | `src/chaosagent/load` | LoadSpec -> k6 `TestRun` composer (load applied during a fault) |
 | `src/chaosagent/observe` | Prometheus client, steady-state hypotheses, observe loop (auto-abort) |
 | `src/chaosagent/execute` | Gate-checked executor (server-side dry-run, ungated abort delete) |
@@ -56,11 +56,12 @@ an autonomous credential** — not a prompt rule, a credential boundary.
 | `src/chaosagent/capacity` | Capacity spec, deterministic recommender + signals (utilization, OpenCost, VPA), auto-reverting scale lifecycle, `recommend`/`scale` runners |
 | `src/chaosagent/loadtest` | Load-test spec, the fixed k6 scenario script, the ramp lifecycle (watches users, replicas and SLO on every tick) and the capacity report |
 | `src/chaosagent/server` | The in-cluster agent: run queue, HTTP API, `serve`, and the `agent` client commands |
-| `config/policies` | `engine.yaml` (source of truth) + Kyverno admission bundle |
+| `config/policies` | `engine.yaml` (source of truth) + Kyverno admission bundle + the same core limits built into the API server (`native/`) |
 | `config/rbac` | Tiered ServiceAccounts + least-privilege Roles |
 | `config/load` | The k6 scenario ConfigMap load tests run |
 | `deploy/helm/chaosagent`, `Dockerfile` | The chart and image that install the agent in a cluster |
-| `scripts` | Local kind rig bring-up / teardown |
+| `deploy/vm-rig` | The Ubuntu image that stands in for a VM on the local rig |
+| `scripts` | Local kind rig; `install-cluster.sh` (any cluster); `add-vm.sh` + `install-chaosd.sh` (onboard a VM); local VM rig |
 | `examples` | Sample target, action, experiment, capacity and load-test specs |
 
 ## Quickstart
@@ -143,12 +144,38 @@ The agent needs Kyverno, Chaos Mesh, the k6 operator and Prometheus in the
 cluster. [`docs/in-cluster-agent.md`](docs/in-cluster-agent.md) covers the
 values, the API, what the agent may touch, and troubleshooting.
 
+## Clusters on any cloud, and VMs
+
+A cluster on EKS, AKS, GKE or on-prem is a target like the kind rig: install the
+prerequisites with `scripts/install-cluster.sh`, then register it with the
+kubeconfig context that reaches it. A `--context` that names another cluster
+is refused.
+
+A **VM group** is a set of machines on AWS, Azure, GCP or on-prem that run
+Chaos Mesh's [chaosd](https://chaos-mesh.org/docs/chaosd-overview/) agent over
+mTLS. Each machine is registered as a `PhysicalMachine` in a `chaos-enabled`
+namespace. The same experiment spec then runs a CPU, memory, network or
+process fault on a share of the machines, through the same engine, Kyverno,
+observe loop and auto-abort:
+
+```bash
+scripts/add-vm.sh --context <ctx> --namespace vms --name web-1 --address 10.0.3.14 --label app=web
+sudo scripts/install-chaosd.sh --certs /path/to/web-1-certs    # on the VM
+uv run chaosagent register examples/target-aws-vms-staging.json
+uv run chaosagent run --target aws-vms-staging --spec examples/experiment-aws-vm-network-latency.json
+```
+
+[`docs/multi-cloud-and-vms.md`](docs/multi-cloud-and-vms.md) covers both, plus a
+local rig with containers standing in for VMs.
+
 ## Safety gate (release-gating test)
 
 `tests/test_safety_gate.py` asserts the invariants that make "fully autonomous"
 defensible, against the **shipped** policy config:
 
-- a fault **cannot** execute outside a `chaos-enabled=true` namespace,
+- a fault **cannot** execute outside a `chaos-enabled=true` namespace, and a
+  VM fault selects only registered machines in its own namespace (never a raw
+  chaosd address),
 - a capacity action **cannot** exceed the replica cap (±50%),
 - every admitted capacity change is **revertible under the same caps** that
   admitted it (`revert-admissible`), so the auto-revert can never be blocked
@@ -214,12 +241,35 @@ defensible, against the **shipped** policy config:
   restart and recorded as interrupted. The pass also fixed runs that scored a
   fault which never injected (now "not measured", exit 1) and lifecycles that
   left a fault, load or unverified scale in place on Ctrl-C or `SIGTERM`.
-- **Next:** Phase 2's cloud-parity run on EKS (needs a live staging cluster),
-  then Phase 4: multi-cloud + VMs + Temporal durability + prod escalation +
-  VPA/KEDA/Karpenter writes.
+- **Phase 4a — Clusters on any cloud, and VM groups — ✅ code complete
+  (live-verified on kind with chaosd stand-ins, 2026-12-24).** Targets carry
+  the kubeconfig context that reaches them; a conflicting `--context` is
+  refused (exit 2). Providers are checked per kind, and a target cannot carry
+  another cloud's workload identity. `scripts/install-cluster.sh` installs the
+  prerequisites on any cluster. A `vm_group` target drives machines through
+  `PhysicalMachineChaos` and chaosd: CPU, memory, network delay/loss/partition
+  and process kill, behind the same engine rules plus a Kyverno policy
+  (`require-registered-machines`) that refuses machines outside the fault's own
+  namespace, actions outside those six and anything that would run a command on
+  the machine. The in-cluster agent can serve a VM group beside
+  its cluster (`machines.*` Helm values). On the rig, against two Ubuntu
+  containers running chaosd: CPU stress hit exactly one of two machines and
+  was undone at its duration (100/100); memory stress and a 200 ms delay
+  passed and cleaned up; a process kill and a partition each tripped the
+  hypothesis and were deleted on the same tick (exit 3); a pod fault on the VM
+  group, a raw `spec.address`, a cross-namespace selector and a mismatched
+  `--context` were all refused. The pass found that chaosd cannot bind its
+  plain-HTTP and mTLS listeners apart (the installer now firewalls the HTTP
+  port) and that chaosd's network faults are IPv4-only (documented). Not yet
+  run on real EKS/AKS/GKE clusters or cloud VMs.
+- **Next:** Phase 2's cloud-parity run on EKS and the same run for a cloud VM
+  group (need live staging infrastructure), then the rest of Phase 4: Temporal
+  durability, prod escalation, cloud-native fault engines (AWS FIS, Azure
+  Chaos Studio) and VPA/KEDA/Karpenter writes.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design,
-[`docs/load-testing.md`](docs/load-testing.md) and
-[`docs/in-cluster-agent.md`](docs/in-cluster-agent.md) for the two guides, and
+[`docs/load-testing.md`](docs/load-testing.md),
+[`docs/in-cluster-agent.md`](docs/in-cluster-agent.md) and
+[`docs/multi-cloud-and-vms.md`](docs/multi-cloud-and-vms.md) for the guides, and
 [`docs/roadmap.md`](docs/roadmap.md) for the phase build plans (components
 mapped to files, verification, and definition of done).

@@ -12,7 +12,7 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from chaosagent.domain.enums import EnvironmentTier
-from chaosagent.domain.targets import Target
+from chaosagent.domain.targets import PROVIDER_FROM_RECORD, Target
 
 _TARGET_LIST = TypeAdapter(list[Target])
 
@@ -88,5 +88,5 @@ class TargetRegistry:
         raw = self._path.read_bytes()
         if not raw.strip():
             return
-        for target in _TARGET_LIST.validate_json(raw):
+        for target in _TARGET_LIST.validate_json(raw, context=PROVIDER_FROM_RECORD):
             self._targets[target.id] = target

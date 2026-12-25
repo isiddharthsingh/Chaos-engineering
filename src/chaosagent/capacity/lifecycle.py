@@ -26,7 +26,7 @@ from chaosagent.agents.permission import ActionBinding, PermissionGate
 from chaosagent.capacity.spec import CapacitySpec, WorkloadRef
 from chaosagent.clock import Clock
 from chaosagent.domain.actions import ProposedAction, ReplicaChange
-from chaosagent.domain.enums import ActionType
+from chaosagent.domain.enums import ActionType, TargetKind
 from chaosagent.domain.policy import PolicyDecision
 from chaosagent.execute import AppliedScale, ExecutionDenied
 from chaosagent.observe import HypothesisResult, ScalarSource, observe_until
@@ -179,6 +179,13 @@ def run_capacity_lifecycle(
     except TargetNotFoundError:
         return _fail(
             run, clock, f"target {spec.target_id!r} is not registered; cannot verify scope"
+        )
+    if target.kind is not TargetKind.KUBERNETES:
+        return _fail(
+            run,
+            clock,
+            f"target {target.id!r} is a {target.kind.value} target; replica changes run on "
+            "Kubernetes targets only",
         )
     try:
         incident = bool(deps.incident_active(spec.namespace)) if deps.incident_active else False

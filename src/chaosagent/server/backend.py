@@ -7,7 +7,10 @@ deterministic stop. The only differences are where the spec came from (an HTTP
 request instead of a file) and whose clock the lifecycle sleeps on (one an
 operator can abort).
 
-The agent serves exactly one target: the cluster it is installed in.
+The agent serves the cluster it is installed in and, optionally, one VM group:
+machines running chaosd, registered as PhysicalMachine objects in namespaces of
+that cluster. A VM fault is a Chaos Mesh CR like a pod fault, so it takes the
+same path; only the composed kind differs.
 """
 
 from __future__ import annotations
@@ -71,6 +74,8 @@ class AgentConfig:
 
     #: The cluster this agent runs in, with its tier and namespace scope.
     target: Target
+    #: The VM group this agent also serves, if any (same tier as the cluster).
+    machines: Target | None = None
     prometheus_url: str | None = None
     #: Cluster-internal remote-write URL handed to k6 for load tests.
     k6_remote_write_url: str | None = None
@@ -159,6 +164,17 @@ class LiveDepsFactory:
         return ChaosMeshExecutor(api, gate, clock=clock).sweep(namespace)
 
 
+def _describe(target: Target) -> dict[str, Any]:
+    return {
+        "id": target.id,
+        "name": target.name,
+        "kind": target.kind.value,
+        "environment": target.environment.value,
+        "provider": target.provider,
+        "namespaces": list(target.allowed_namespaces),
+    }
+
+
 def _readable(exc: ValidationError) -> str:
     problems = []
     for error in exc.errors():
@@ -178,25 +194,27 @@ class AgentBackend:
     def __init__(self, config: AgentConfig, factory: DepsFactory | None = None) -> None:
         self._config = config
         self._registry = TargetRegistry()
-        self._registry.register(config.target)
+        for target in self.targets:
+            self._registry.register(target)
         self._factory = factory or LiveDepsFactory(config, self._registry)
 
     @property
     def registry(self) -> TargetRegistry:
         return self._registry
 
+    @property
+    def targets(self) -> tuple[Target, ...]:
+        """Every target this agent serves: its cluster, then its VM group."""
+        machines = self._config.machines
+        return (self._config.target,) if machines is None else (self._config.target, machines)
+
     def info(self) -> dict[str, Any]:
         """What this agent is and what it may touch — nothing secret."""
-        target = self._config.target
+        machines = self._config.machines
         return {
             "version": __version__,
-            "target": {
-                "id": target.id,
-                "name": target.name,
-                "environment": target.environment.value,
-                "provider": target.provider,
-                "namespaces": list(target.allowed_namespaces),
-            },
+            "target": _describe(self._config.target),
+            "machines": None if machines is None else _describe(machines),
             "kinds": [kind.value for kind in RunKind],
             "prometheus_url": self._config.prometheus_url,
             "k6_metrics_exported": self._config.k6_remote_write_url is not None,
@@ -220,8 +238,8 @@ class AgentBackend:
     # -- RunBackend ----------------------------------------------------------------
 
     def validate(self, kind: RunKind, spec: dict[str, Any]) -> ValidatedSpec:
-        """Parse the spec. The agent serves one target, so a spec may leave
-        ``target_id`` out; one that names a different target is refused.
+        """Parse the spec. A spec may leave ``target_id`` out to mean the
+        cluster; one that names a target this agent does not serve is refused.
 
         Scope (namespace, tier, caps) is deliberately *not* judged here: that
         is the policy engine's verdict, and it is recorded on the run.
@@ -236,9 +254,10 @@ class AgentBackend:
         except ValidationError as exc:
             raise ValueError(f"invalid {kind.value} spec: {_readable(exc)}") from None
         named = getattr(model, "target_id", None)
-        if named != target_id:
+        served = [target.id for target in self.targets]
+        if named not in served:
             raise ValueError(
-                f"spec targets {named!r} but this agent serves {target_id!r}"
+                f"spec targets {named!r} but this agent serves {' and '.join(map(repr, served))}"
             )
         return ValidatedSpec(
             kind=kind,

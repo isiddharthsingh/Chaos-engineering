@@ -79,6 +79,42 @@ def _target(args: argparse.Namespace) -> Target | str:
         return f"invalid target configuration: {exc}"
 
 
+def _machines(args: argparse.Namespace, cluster: Target) -> Target | str | None:
+    """The VM group this agent also serves: machines registered as
+    PhysicalMachine objects in the given namespaces. None when none are given."""
+    namespaces = list(args.machine_namespace or [])
+    if not namespaces:
+        namespaces = [
+            name.strip()
+            for name in (_env("CHAOSAGENT_MACHINE_NAMESPACES") or "").split(",")
+            if name.strip()
+        ]
+    if not namespaces:
+        return None
+    overlap = sorted(set(namespaces) & set(cluster.allowed_namespaces))
+    if overlap:
+        return (
+            f"{', '.join(overlap)} is listed both as a workload namespace and a machine "
+            "namespace; a namespace holds one or the other"
+        )
+    target_id = args.machines_target_id or _env("CHAOSAGENT_MACHINES_TARGET_ID") or "vms"
+    if target_id == cluster.id:
+        return f"the VM group needs its own target id; {target_id!r} is the cluster's"
+    try:
+        return Target(
+            id=target_id,
+            name=f"VM group served by {cluster.id}",
+            kind=TargetKind.VM_GROUP,
+            # One agent, one tier: its VM group is judged as its cluster is.
+            environment=cluster.environment,
+            provider=args.machines_provider or _env("CHAOSAGENT_MACHINES_PROVIDER") or "unknown",
+            allowed_namespaces=namespaces,
+            credential=CredentialRef(service_account="agent-experimenter"),
+        )
+    except (ValidationError, ValueError) as exc:
+        return f"invalid VM group configuration: {exc}"
+
+
 def _sweep(backend: AgentBackend, namespaces: list[str]) -> list[str]:
     """Crash recovery: remove what a previous process left applied. Whatever
     was running then is recorded as interrupted, so nothing is resumed.
@@ -127,9 +163,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     target = _target(args)
     if isinstance(target, str):
         return _fail(target)
+    machines = _machines(args, target)
+    if isinstance(machines, str):
+        return _fail(machines)
 
     config = AgentConfig(
         target=target,
+        machines=machines,
         prometheus_url=args.prom_url or _env("CHAOSAGENT_PROMETHEUS_URL"),
         k6_remote_write_url=args.k6_remote_write_url or _env("CHAOSAGENT_K6_REMOTE_WRITE_URL"),
         k6_image=args.k6_image or _env("CHAOSAGENT_K6_IMAGE"),
@@ -143,7 +183,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         journal = RunJournal(data_dir / "runs")
     except OSError as exc:
         return _fail(f"could not use data directory {data_dir}: {exc}")
-    unswept = _sweep(backend, list(target.allowed_namespaces))
+    namespaces = [ns for served in backend.targets for ns in served.allowed_namespaces]
+    unswept = _sweep(backend, namespaces)
     queue = RunQueue(backend, journal, unswept=unswept)
     api = AgentApi(queue, backend.info, token=token)
     try:
@@ -161,13 +202,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     queue.start()
     threading.Thread(target=server.serve_forever, name="chaosagent-http", daemon=True).start()
     log.info(
-        "chaosagent agent serving %s (%s) on %s://%s:%d; namespaces: %s",
+        "chaosagent agent serving %s (%s) on %s://%s:%d; namespaces: %s%s",
         target.id,
         target.environment.value,
         "https" if args.tls_cert else "http",
         host,
         server.server_address[1],
         ", ".join(target.allowed_namespaces),
+        ""
+        if machines is None
+        else f"; VM group {machines.id}: {', '.join(machines.allowed_namespaces)}",
     )
     stop.wait()
     log.info("shutting down: aborting any run in progress and tearing it down")
@@ -206,6 +250,22 @@ def add_agent_commands(sub: Any) -> None:
         help="namespace the agent may act in (repeatable; or CHAOSAGENT_NAMESPACES=a,b)",
     )
     serve.add_argument("--provider", help="eks | aks | gke | kind | onprem")
+    serve.add_argument(
+        "--machine-namespace",
+        action="append",
+        help=(
+            "namespace whose PhysicalMachine objects form this agent's VM group "
+            "(repeatable; or CHAOSAGENT_MACHINE_NAMESPACES=a,b)"
+        ),
+    )
+    serve.add_argument(
+        "--machines-target-id",
+        help="id specs use for the VM group (default: vms; or CHAOSAGENT_MACHINES_TARGET_ID)",
+    )
+    serve.add_argument(
+        "--machines-provider",
+        help="where the VMs run: aws | azure | gcp | onprem (or CHAOSAGENT_MACHINES_PROVIDER)",
+    )
     serve.add_argument("--prom-url", help="Prometheus base URL (or CHAOSAGENT_PROMETHEUS_URL)")
     serve.add_argument(
         "--k6-remote-write-url",

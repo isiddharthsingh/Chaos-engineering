@@ -1,0 +1,59 @@
+# Kyverno ClusterPolicy — a fault stays in the cluster that admitted it.
+#
+# Every Chaos Mesh fault kind has a spec.remoteCluster field. When it names a
+# registered RemoteCluster, Chaos Mesh injects the fault THERE, past this
+# cluster's namespace opt-in and blast-radius cap, and past the environment tier
+# the target was registered with (a fault admitted on staging could land on
+# prod). chaosagent never sets it: a target is reached through its own
+# kubeconfig context.
+#
+# The list is every kind that has the field, not only the ones the experimenter
+# may create, and the policy binds every identity: the agent may create
+# Schedules and Workflows, and the fault inside one is created by Chaos Mesh's
+# own identity and can be of any kind.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-local-cluster
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+  annotations:
+    policies.kyverno.io/description: >-
+      Deny any Chaos Mesh fault that names a remote cluster. A fault runs only
+      in the cluster whose guardrails admitted it.
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: no-remote-cluster
+      match:
+        any:
+          - resources:
+              kinds:
+                - PodChaos
+                - NetworkChaos
+                - StressChaos
+                - IOChaos
+                - DNSChaos
+                - HTTPChaos
+                - TimeChaos
+                - PhysicalMachineChaos
+                - JVMChaos
+                - KernelChaos
+                - BlockChaos
+                - AWSChaos
+                - AzureChaos
+                - GCPChaos
+              # Never DELETE: stopping a fault must not be refusable.
+              operations: ["CREATE", "UPDATE"]
+      validate:
+        message: >-
+          [require-local-cluster] spec.remoteCluster would run this fault in
+          another cluster, past the guardrails of this one; register that
+          cluster as its own target instead.
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.spec.remoteCluster || '') }}"
+                operator: GreaterThan
+                value: 0

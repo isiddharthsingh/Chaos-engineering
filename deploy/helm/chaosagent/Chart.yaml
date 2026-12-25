@@ -6,7 +6,8 @@ description: >-
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-kubeVersion: ">=1.25.0-0"
+# 1.30: ValidatingAdmissionPolicy, the guardrails that hold when Kyverno does not.
+kubeVersion: ">=1.30.0-0"
 keywords:
   - chaos-engineering
   - load-testing

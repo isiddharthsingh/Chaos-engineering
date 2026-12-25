@@ -15,3 +15,5 @@ scripts
 deploy
 *.kubeconfig
 .env
+.vm-rig
+chaosd-certs

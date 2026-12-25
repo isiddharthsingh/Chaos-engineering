@@ -221,7 +221,7 @@ def test_plan_loadtest_asks_once_and_returns_the_typed_spec() -> None:
     assert system == loadtest_system_prompt(PolicyConfig())
     assert "Design one load test." in prompt
     assert "Intent: how many users before the frontend scales" in prompt
-    assert "Target id: kind-local (kind, dev)" in prompt
+    assert "Target id: kind-local (kubernetes, kind, dev)" in prompt
     assert "Namespace: boutique" in prompt
 
 

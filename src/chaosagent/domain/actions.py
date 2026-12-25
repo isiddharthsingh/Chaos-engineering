@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from chaosagent.domain.enums import ActionType, EnvironmentTier, FaultType, TargetKind
 from chaosagent.domain.targets import _SLUG_RE
+
+#: A Linux network interface name (IFNAMSIZ is 16 bytes including the NUL).
+_DEVICE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,14}\Z")
+#: An RFC 1123 hostname.
+_HOSTNAME_RE = re.compile(
+    r"\A(?=.{1,253}\Z)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
+)
+#: The widest CIDR block a VM network fault may name. A wider one (0.0.0.0/1) is
+#: "all traffic" in all but name.
+_MIN_DESTINATION_PREFIX = 8
+#: A process name or PID as chaosd matches it: no spaces, no shell syntax.
+_PROCESS_RE = re.compile(r"\A[A-Za-z0-9._:+@/-]{1,64}\Z")
 
 
 class WorkloadRef(BaseModel):
@@ -95,6 +110,50 @@ class NetworkFault(BaseModel):
     correlation_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     #: -> spec.direction (traffic direction relative to the selected pods).
     direction: Literal["to", "from", "both"] = "to"
+    #: VM targets only: the network interface the fault is applied to (chaosd
+    #: ``device``, e.g. "eth0" or "ens5").
+    device: str | None = None
+    #: VM targets only: the one host the fault affects traffic to — an IPv4
+    #: address, an IPv4 CIDR block (/8 or narrower) or a hostname. Required on
+    #: VMs: a fault on all of a machine's traffic would also cut the controller
+    #: off from the chaosd that has to undo it.
+    destination: str | None = None
+
+    @field_validator("device")
+    @classmethod
+    def _valid_device(cls, value: str | None) -> str | None:
+        if value is not None and not _DEVICE_RE.match(value):
+            raise ValueError(f"device {value!r} is not a network interface name")
+        return value
+
+    @field_validator("destination")
+    @classmethod
+    def _valid_destination(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            # No hostname ends in a number: "10.0.0.300" is a mistyped address,
+            # and would fail only once the fault reached the machine.
+            if not _HOSTNAME_RE.match(value) or value.rpartition(".")[2].isdigit():
+                raise ValueError(
+                    f"destination {value!r} is not an IPv4 address, CIDR block or hostname"
+                ) from None
+            return value
+        if network.version != 4:
+            # chaosd matches the destination with iptables and an IPv4 ipset.
+            raise ValueError(
+                f"destination {value!r} is IPv6; faults on VMs affect IPv4 traffic only"
+            )
+        if network.prefixlen < _MIN_DESTINATION_PREFIX:
+            # 0.0.0.0/0 is "all traffic", which is what a destination prevents.
+            raise ValueError(
+                f"destination {value!r} covers too many addresses; "
+                f"name one host, or a block of /{_MIN_DESTINATION_PREFIX} or narrower"
+            )
+        # chaosd reads a block only as address/prefix, never as address/netmask.
+        return str(network) if "/" in value else value
 
 
 class StressFault(BaseModel):
@@ -151,6 +210,29 @@ class TimeFault(BaseModel):
     clock_ids: tuple[str, ...] = ()
 
 
+class ProcessFault(BaseModel):
+    """Parameters for killing a process on a machine (VM-group targets only).
+
+    Nothing restarts the process but the machine's own supervisor (systemd,
+    a container runtime), exactly as only a ReplicaSet brings back a killed
+    pod: what the experiment measures is whether it does.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: -> process.process (a process name, or a PID, as chaosd matches it).
+    name: str = Field(min_length=1)
+    #: -> process.signal: 9 (SIGKILL) or 15 (SIGTERM).
+    signal: Literal[9, 15] = 9
+
+    @field_validator("name")
+    @classmethod
+    def _valid_name(cls, value: str) -> str:
+        if not _PROCESS_RE.match(value):
+            raise ValueError(f"process {value!r} must be a process name or PID")
+        return value
+
+
 #: FaultType -> the parameter block it requires (None for the pod family, which
 #: is fully described by the shared selector/ratio/duration fields).
 _PARAM_BLOCKS: dict[FaultType, str | None] = {
@@ -165,9 +247,10 @@ _PARAM_BLOCKS: dict[FaultType, str | None] = {
     FaultType.IO_STRESS: "io",
     FaultType.DNS_CHAOS: "dns",
     FaultType.TIME_SKEW: "time",
+    FaultType.PROCESS_KILL: "process",
 }
 
-_BLOCK_FIELDS = ("network", "stress", "io", "dns", "time")
+_BLOCK_FIELDS = ("network", "stress", "io", "dns", "time", "process")
 
 
 class FaultSpec(BaseModel):
@@ -182,9 +265,10 @@ class FaultSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     fault_type: FaultType
-    #: Label selector identifying the blast radius (e.g. {"app": "payments"}).
+    #: Label selector identifying the blast radius (e.g. {"app": "payments"}):
+    #: pod labels on a Kubernetes target, PhysicalMachine labels on a VM group.
     selector: dict[str, str] = Field(default_factory=dict)
-    #: Fraction of matched pods to affect (0 < x <= 1) or an absolute count via mode.
+    #: Fraction of matched pods (or machines) to affect (0 < x <= 1).
     ratio: float = Field(default=1.0, gt=0.0, le=1.0)
     #: How long the fault runs before the engine self-reverts.
     duration_seconds: int = Field(gt=0)
@@ -197,6 +281,7 @@ class FaultSpec(BaseModel):
     io: IOFault | None = None
     dns: DNSFault | None = None
     time: TimeFault | None = None
+    process: ProcessFault | None = None
 
     @model_validator(mode="after")
     def _block_matches_fault_type(self) -> FaultSpec:

@@ -34,6 +34,9 @@ spec:
                 - DNSChaos
                 - HTTPChaos
                 - TimeChaos
+                - PhysicalMachineChaos
+              # Never DELETE: stopping a fault must not be refusable.
+              operations: ["CREATE", "UPDATE"]
       context:
         - name: ns
           apiCall:

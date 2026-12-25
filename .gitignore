@@ -26,3 +26,7 @@ htmlcov/
 
 # OS
 .DS_Store
+
+# VM rig state and chaosd certificates (private keys) written by scripts/add-vm.sh
+.vm-rig/
+chaosd-certs/

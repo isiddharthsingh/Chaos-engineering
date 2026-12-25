@@ -1,0 +1,11 @@
+{
+  "id": "gcp-vms-staging",
+  "name": "Checkout Compute Engine VMs (staging)",
+  "kind": "vm_group",
+  "environment": "staging",
+  "provider": "gcp",
+  "kube_context": "gke_my-project_us-central1_staging",
+  "allowed_namespaces": ["vms"],
+  "labels": {"team": "checkout"},
+  "credential": {"service_account": "agent-experimenter"}
+}

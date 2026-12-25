@@ -80,6 +80,20 @@ the matching block; pod faults take none):
     patterns)
   * time_skew — block `time` (time_offset such as "-10m")
 
+VM groups: when the target kind is vm_group, the namespace holds Chaos Mesh
+PhysicalMachine objects (machines running chaosd), not pods. fault.selector
+matches PhysicalMachine labels and fault.ratio is a fraction of the matched
+machines. Only these fault types run on machines:
+  * cpu_stress — block `stress` with cpu_workers AND cpu_load_percent
+  * memory_stress — block `stress` with memory_size only (no memory_workers)
+  * network_latency / network_loss / network_partition — block `network`; it
+    must set device (the interface, e.g. "eth0") and destination (ONE IPv4
+    address, CIDR or hostname the fault applies to); partition takes direction "to" or "from"
+  * process_kill — block `process` with name (process name or PID) and signal
+    9 or 15
+container_names and load are not accepted on VM groups. Steady-state queries
+read the machines' own metrics (e.g. node_exporter or the service they run).
+
 Design guidance: pick a fault the workload should survive, and steady-state
 hypotheses as PromQL threshold checks (e.g. available replicas >= 1, error
 rate < 5%). Prefer conservative blast radii.
@@ -334,7 +348,8 @@ class PlannerHarness:
         prompt = (
             f"{task}\n"
             f"Intent: {intent}\n"
-            f"Target id: {target.id} ({target.provider}, {target.environment.value})\n"
+            f"Target id: {target.id} ({target.kind.value}, {target.provider}, "
+            f"{target.environment.value})\n"
             f"Namespace: {namespace}\n"
         )
         reply = await self._query(prompt, system_prompt)

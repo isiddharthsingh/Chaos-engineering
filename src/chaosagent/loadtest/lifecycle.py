@@ -26,7 +26,7 @@ from typing import Any
 from chaosagent.agents.permission import ActionBinding
 from chaosagent.clock import Clock
 from chaosagent.domain.actions import ProposedAction
-from chaosagent.domain.enums import ActionType
+from chaosagent.domain.enums import ActionType, TargetKind
 from chaosagent.execute import AppliedExperiment, ExecutionDenied
 from chaosagent.loadtest.ramp import (
     await_start,
@@ -98,6 +98,13 @@ def run_loadtest_lifecycle(
     except TargetNotFoundError:
         return _fail(
             run, clock, f"target {spec.target_id!r} is not registered; cannot verify scope"
+        )
+    if target.kind is not TargetKind.KUBERNETES:
+        return _fail(
+            run,
+            clock,
+            f"target {target.id!r} is a {target.kind.value} target; load tests run on "
+            "Kubernetes targets only",
         )
     try:
         chaos_enabled = deps.namespace_chaos_enabled(spec.namespace)

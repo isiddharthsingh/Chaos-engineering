@@ -11,6 +11,10 @@
 # Prerequisites, installed separately: Kyverno (the admission gates — the chart
 # refuses to install its write grants without them), Chaos Mesh (faults), the
 # k6 operator (load), and a Prometheus that scrapes kube-state-metrics.
+# scripts/install-cluster.sh installs Kyverno and Chaos Mesh on any cluster
+# (EKS, AKS, GKE, on-prem), and the k6 operator with --with-k6. It also applies
+# the policies and RBAC this chart contains, so after it add
+# `--take-ownership --force-conflicts` (Helm 3.17+: `--take-ownership` only).
 
 image:
   # Build it from this repository's Dockerfile and push it to your registry.
@@ -36,6 +40,19 @@ target:
 #
 #   kubectl label namespace <ns> chaos-enabled=true
 namespaces: []
+
+# Optional: a VM group the agent also serves — machines running chaosd,
+# registered as Chaos Mesh PhysicalMachine objects in these namespaces (see
+# docs/multi-cloud-and-vms.md). Each listed namespace gets the experimenter
+# Role, and the experimenter gets the one cluster-wide grant VM faults need
+# (`use` on physicalmachinechaos, which writes nothing). Opt each namespace in
+# yourself, as for workloads. Empty: the agent drives pod faults only.
+machines:
+  # How specs refer to the VM group (`target_id`).
+  targetId: vms
+  # aws | azure | gcp | onprem
+  provider: ""
+  namespaces: []
 
 prometheus:
   # Where the agent reads steady-state and capacity signals from.

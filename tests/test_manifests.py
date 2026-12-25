@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
 from chaosagent.config import load_policy_config
+from chaosagent.faults import VM_ACTIONS
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 RBAC_DIR = CONFIG_DIR / "rbac"
@@ -63,21 +65,241 @@ def test_no_cluster_admin_binding() -> None:
             assert role != "cluster-admin", f"{path}: binds cluster-admin"
 
 
+def _cluster_roles() -> dict[str, dict]:
+    return {
+        doc["metadata"]["name"]: doc
+        for _, doc in _all_manifests()
+        if doc.get("kind") == "ClusterRole"
+    }
+
+
 def test_experimenter_write_is_namespaced_only() -> None:
     # The experimenter's write grants must come from a namespaced Role bound by a
-    # RoleBinding — never a ClusterRoleBinding. That is the namespace-scope boundary.
+    # RoleBinding — never a ClusterRoleBinding. That is the namespace-scope
+    # boundary. The one cluster-wide binding it may hold is Chaos Mesh's `use`
+    # on physicalmachinechaos (VM groups), which is not a write verb at all.
     saw_role_binding = False
+    roles = _cluster_roles()
     for path, doc in _all_manifests():
         if doc.get("kind") == "ClusterRoleBinding":
             names = {s.get("name") for s in doc.get("subjects", [])}
-            assert "agent-experimenter" not in names, (
-                f"{path}: experimenter must not have a cluster-wide binding"
-            )
+            if "agent-experimenter" in names:
+                rules = roles[doc["roleRef"]["name"]]["rules"]
+                assert rules == [
+                    {
+                        "apiGroups": ["chaos-mesh.org"],
+                        "resources": ["physicalmachinechaos"],
+                        "verbs": ["use"],
+                    }
+                ], f"{path}: experimenter must not have a cluster-wide write binding"
         if doc.get("kind") == "RoleBinding":
             names = {s.get("name") for s in doc.get("subjects", [])}
             if "agent-experimenter" in names:
                 saw_role_binding = True
     assert saw_role_binding, "expected a namespaced RoleBinding for agent-experimenter"
+
+
+def test_machine_fault_grant_ships_with_its_gates() -> None:
+    # Gate before grant: the experimenter may create PhysicalMachineChaos only
+    # because every chaos admission policy matches that kind, and
+    # require-registered-machines confines it to machines registered in the
+    # fault's own namespace (no raw chaosd addresses, no other namespaces).
+    role = next(
+        d for d in _docs(RBAC_DIR / "02-experimenter-role.yaml") if d["kind"] == "Role"
+    )
+    granted = {r for rule in role["rules"] for r in rule.get("resources", [])}
+    assert "physicalmachinechaos" in granted
+    assert "physicalmachines" not in granted, "the agent must not register machines itself"
+    for name in ("require-chaos-namespace", "cap-blast-radius", "require-experiment-ttl"):
+        policy = next(
+            d for d in _docs(KYVERNO_DIR / "chaos" / f"{name}.yaml") if d["kind"] == "ClusterPolicy"
+        )
+        for rule in policy["spec"]["rules"]:
+            kinds = rule["match"]["any"][0]["resources"]["kinds"]
+            assert "PhysicalMachineChaos" in kinds, f"{name}/{rule['name']} must match VM faults"
+    machines = next(
+        d
+        for d in _docs(KYVERNO_DIR / "chaos" / "require-registered-machines.yaml")
+        if d["kind"] == "ClusterPolicy"
+    )
+    rules = {rule["name"]: rule for rule in machines["spec"]["rules"]}
+    assert set(rules) == {
+        "no-direct-chaosd-addresses",
+        "machines-in-own-namespace-only",
+        "allowed-machine-actions-only",
+        "no-commands-or-raw-options",
+    }
+    conditions = {}
+    for name, rule in rules.items():
+        # Unscoped on purpose: the agent may create Schedules and Workflows, and
+        # Chaos Mesh's own identity creates the machine fault inside those.
+        assert rule["match"] == {
+            "any": [
+                {
+                    "resources": {
+                        "kinds": ["PhysicalMachineChaos"],
+                        "operations": ["CREATE", "UPDATE"],
+                    }
+                }
+            ]
+        }
+        assert "exclude" not in rule
+        conditions[name] = rule["validate"]["deny"]["conditions"]["any"]
+
+    def refuses_any(rule: str, field: str) -> bool:
+        return any(
+            f"length(request.object.spec.{field} ||" in c["key"]
+            and c["operator"] == "GreaterThan"
+            and c["value"] == 0
+            for c in conditions[rule]
+        )
+
+    # Every way a CR can name a machine outside its own namespace.
+    assert refuses_any("no-direct-chaosd-addresses", "address")
+    assert refuses_any("machines-in-own-namespace-only", "selector.physicalMachines")
+    assert any(
+        c["operator"] == "AnyNotIn" and c["value"] == ["{{ request.namespace }}"]
+        for c in conditions["machines-in-own-namespace-only"]
+    )
+    # chaosd runs as root: nothing may hand it a command or raw stress-ng flags.
+    assert refuses_any("no-commands-or-raw-options", "process.recoverCmd")
+    assert refuses_any("no-commands-or-raw-options", '"stress-cpu".options')
+    assert refuses_any("no-commands-or-raw-options", '"stress-mem".options')
+    # Anti-drift: admission allows exactly the actions the composer can emit.
+    (action,) = conditions["allowed-machine-actions-only"]
+    assert action["operator"] == "AnyNotIn"
+    assert sorted(action["value"]) == sorted(VM_ACTIONS.values())
+
+
+def test_no_fault_can_be_sent_to_another_cluster() -> None:
+    # Every Chaos Mesh kind with a spec.remoteCluster field (2.8.10 CRDs), not
+    # only the ones the experimenter may create: it may create Schedules and
+    # Workflows, and Chaos Mesh's own identity creates whatever kind is inside.
+    policy = next(
+        d
+        for d in _docs(KYVERNO_DIR / "chaos" / "require-local-cluster.yaml")
+        if d["kind"] == "ClusterPolicy"
+    )
+    assert policy["spec"]["validationFailureAction"] == "Enforce"
+    (rule,) = policy["spec"]["rules"]
+    assert "exclude" not in rule
+    (match,) = rule["match"]["any"]
+    assert set(match) == {"resources"}, "must bind every identity, not just the agent"
+    assert set(match["resources"]["kinds"]) == {
+        "AWSChaos", "AzureChaos", "BlockChaos", "DNSChaos", "GCPChaos", "HTTPChaos", "IOChaos",
+        "JVMChaos", "KernelChaos", "NetworkChaos", "PhysicalMachineChaos", "PodChaos",
+        "StressChaos", "TimeChaos",
+    }  # fmt: skip
+    (condition,) = rule["validate"]["deny"]["conditions"]["any"]
+    assert "length(request.object.spec.remoteCluster ||" in condition["key"]
+    assert (condition["operator"], condition["value"]) == ("GreaterThan", 0)
+
+
+def _native(name: str) -> dict[str, Any]:
+    docs = _docs(CONFIG_DIR / "policies" / "native" / "guardrails.yaml")
+    binding = next(
+        d
+        for d in docs
+        if d["kind"] == "ValidatingAdmissionPolicyBinding" and d["spec"]["policyName"] == name
+    )
+    # Bound to the whole cluster, refusing (not just warning).
+    assert binding["spec"] == {"policyName": name, "validationActions": ["Deny"]}
+    policy = next(
+        d
+        for d in docs
+        if d["kind"] == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == name
+    )
+    spec: dict[str, Any] = policy["spec"]
+    assert spec["failurePolicy"] == "Fail"
+    return spec
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted([*(KYVERNO_DIR / "chaos").glob("*.yaml"), *(KYVERNO_DIR / "load").glob("*.yaml")]),
+    ids=lambda path: path.stem,
+)
+def test_no_policy_can_refuse_to_stop_a_fault(path: Path) -> None:
+    # A rule that names no operations also matches DELETE, judged against the
+    # object being deleted: it would refuse the rollback of a running fault.
+    policies = [d for d in _docs(path) if d["kind"] == "ClusterPolicy"]
+    assert policies
+    for policy in policies:
+        for rule in policy["spec"]["rules"]:
+            for clause in rule["match"]["any"]:
+                operations = clause["resources"].get("operations")
+                assert operations, f"{rule['name']} names no operations"
+                assert "DELETE" not in operations, rule["name"]
+
+
+def test_the_api_server_itself_enforces_the_fault_guardrails() -> None:
+    # Kyverno publishes an empty rule list for a few seconds when it starts after
+    # a long outage, and the API server then admits everything. These policies
+    # run inside the API server and do not depend on Kyverno at all.
+    config = load_policy_config()
+    spec = _native("chaosagent-fault-guardrails")
+    rules = spec["matchConstraints"]["resourceRules"]
+    # Only creation: a rollback delete, and the controllers' own updates that
+    # undo a fault, must always go through.
+    assert all(rule["operations"] == ["CREATE"] for rule in rules)
+    guarded = {resource for rule in rules for resource in rule["resources"]}
+    gated = {
+        kind.lower() + ("" if kind.endswith("Chaos") else "s")
+        for folder in ("chaos", "load")
+        for path in (KYVERNO_DIR / folder).glob("*.yaml")
+        for doc in _docs(path)
+        for rule in doc["spec"]["rules"]
+        for match in rule["match"]["any"]
+        for kind in match["resources"]["kinds"]
+    }
+    assert guarded == gated, "must cover every kind the Kyverno bundle gates"
+
+    # Anti-drift: the same caps as the engine, the same actions as the composer.
+    variables = {v["name"]: v["expression"] for v in spec["variables"]}
+    assert int(variables["maxPercent"]) == round(config.max_fault_ratio * 100)
+    assert variables["maxDuration"] == f"duration('{config.max_fault_duration_seconds}s')"
+    assert int(variables["maxParallelism"]) == config.max_load_parallelism
+    assert set(re.findall(r"'([a-z-]+)'", variables["machineActions"])) == set(VM_ACTIONS.values())
+    text = " ".join(v["expression"] for v in spec["validations"])
+    for field in (
+        "chaos-enabled", "spec.mode", "spec.value", "spec.duration", "spec.remoteCluster",
+        "spec.address", "selector.namespaces", "selector.physicalMachines", "recoverCmd",
+        ".options", "spec.parallelism",
+    ):  # fmt: skip
+        assert field in text
+
+
+def test_the_api_server_itself_enforces_the_replica_cap() -> None:
+    from chaosagent.execute.kubernetes import EXPERIMENTER_USER
+
+    spec = _native("chaosagent-capacity-guardrails")
+    # The agent only: the cluster's own autoscaler makes the same calls.
+    (condition,) = spec["matchConditions"]
+    assert condition["expression"] == f"request.userInfo.username == '{EXPERIMENTER_USER}'"
+    variables = {v["name"]: v["expression"] for v in spec["variables"]}
+    cap = load_policy_config().max_replica_pct_change
+    assert int(variables["maxPercent"]) == round(cap * 100)
+    for field in ("spec.replicas", "spec.minReplicas", "spec.maxReplicas"):
+        assert field in variables["changes"]
+
+
+def test_the_native_guardrails_are_installed_with_the_rest() -> None:
+    for script in ("install-cluster.sh", "kind-up.sh"):
+        text = (CONFIG_DIR.parent / "scripts" / script).read_text()
+        assert "config/policies/native/guardrails.yaml" in text
+
+
+def test_kyverno_keeps_an_admission_pod_through_node_maintenance() -> None:
+    # Kyverno's gates fail closed, so with no admission pod left every fault,
+    # and every HPA update in the cluster, is refused until one is back.
+    (pdb,) = _docs(CONFIG_DIR / "kyverno" / "admission-pdb.yaml")
+    assert (pdb["kind"], pdb["metadata"]["namespace"]) == ("PodDisruptionBudget", "kyverno")
+    assert pdb["spec"]["maxUnavailable"] == 1
+    labels = pdb["spec"]["selector"]["matchLabels"]
+    assert labels["app.kubernetes.io/component"] == "admission-controller"
+    installer = (CONFIG_DIR.parent / "scripts" / "install-cluster.sh").read_text()
+    assert "config/kyverno/admission-pdb.yaml" in installer
+    assert "KYVERNO_REPLICAS=3" in installer
 
 
 def test_replica_cap_matches_engine_config() -> None:

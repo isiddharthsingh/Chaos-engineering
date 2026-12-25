@@ -1,0 +1,135 @@
+# Kyverno ClusterPolicy — keeps VM faults behind the same namespace opt-in as
+# pod faults, and to the faults chaosagent knows how to bound.
+#
+# A PhysicalMachineChaos reaches machines through chaosd, which runs as root.
+# Three of its shapes would let a CR in an opted-in namespace reach machines
+# nobody opted in:
+#   * spec.address — raw chaosd endpoints, which bypass the PhysicalMachine
+#     registry entirely (any reachable chaosd, in any environment);
+#   * spec.selector.namespaces naming another namespace — machines registered
+#     in a namespace that never carried chaos-enabled=true;
+#   * spec.selector.physicalMachines — names machines one by one as
+#     {namespace: [machine]}, in any namespace.
+# All are denied, so a machine is in a fault's blast radius only if an
+# operator registered it as a PhysicalMachine in the fault's own, labelled
+# namespace.
+#
+# RBAC cannot tell one spec.action from another, and the CRD accepts some that
+# are arbitrary root on the machine (user_defined runs a command, file-* edits
+# files, vm destroys a guest). So the action is an allowlist: exactly the ones
+# in src/chaosagent/faults/machines.py (tests/test_manifests.py fails if the two
+# drift). The fields that smuggle a command or raw stress-ng flags into an
+# allowed action are denied too; the flags would also undo the load limits.
+#
+# chaosagent's composer never emits any of these shapes; this holds for
+# hand-written CRs. It binds every identity, not just the agent's: the agent may
+# create Schedules and Workflows, and the machine fault inside one is created
+# by Chaos Mesh's own identity.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-registered-machines
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+  annotations:
+    policies.kyverno.io/description: >-
+      A PhysicalMachineChaos may only select PhysicalMachine objects in its own
+      namespace, never raw chaosd addresses, and may only run the machine faults
+      chaosagent composes, never a command. Pairs with require-chaos-namespace
+      and require-local-cluster.
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: no-direct-chaosd-addresses
+      match:
+        any:
+          - resources:
+              kinds:
+                - PhysicalMachineChaos
+              # Never DELETE: stopping a fault must not be refusable.
+              operations: ["CREATE", "UPDATE"]
+      validate:
+        message: >-
+          [require-registered-machines] spec.address reaches chaosd endpoints
+          directly, bypassing the PhysicalMachine registry and the namespace
+          opt-in; select registered machines with spec.selector instead.
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.spec.address || `[]`) }}"
+                operator: GreaterThan
+                value: 0
+    - name: machines-in-own-namespace-only
+      match:
+        any:
+          - resources:
+              kinds:
+                - PhysicalMachineChaos
+              operations: ["CREATE", "UPDATE"]
+      validate:
+        message: >-
+          [require-registered-machines] spec.selector.namespaces must name only
+          the experiment's own namespace '{{ request.namespace }}', and
+          spec.selector.physicalMachines is not allowed; select by label.
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.spec.selector.namespaces || `[]`) }}"
+                operator: Equals
+                value: 0
+              - key: "{{ request.object.spec.selector.namespaces || `[]` }}"
+                operator: AnyNotIn
+                value:
+                  - "{{ request.namespace }}"
+              - key: "{{ length(request.object.spec.selector.physicalMachines || `{}`) }}"
+                operator: GreaterThan
+                value: 0
+    - name: allowed-machine-actions-only
+      match:
+        any:
+          - resources:
+              kinds:
+                - PhysicalMachineChaos
+              operations: ["CREATE", "UPDATE"]
+      validate:
+        message: >-
+          [require-registered-machines] spec.action is not a machine fault
+          chaosagent runs; allowed: stress-cpu, stress-mem, network-delay,
+          network-loss, network-partition, process.
+        deny:
+          conditions:
+            any:
+              - key: "{{ request.object.spec.action || '' }}"
+                operator: AnyNotIn
+                value:
+                  - stress-cpu
+                  - stress-mem
+                  - network-delay
+                  - network-loss
+                  - network-partition
+                  - process
+    - name: no-commands-or-raw-options
+      match:
+        any:
+          - resources:
+              kinds:
+                - PhysicalMachineChaos
+              operations: ["CREATE", "UPDATE"]
+      validate:
+        message: >-
+          [require-registered-machines] process.recoverCmd and stress-*.options
+          hand chaosd, which runs as root, a command or raw stress-ng flags;
+          neither is allowed.
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.spec.process.recoverCmd || '') }}"
+                operator: GreaterThan
+                value: 0
+              - key: '{{ length(request.object.spec."stress-cpu".options || `[]`) }}'
+                operator: GreaterThan
+                value: 0
+              - key: '{{ length(request.object.spec."stress-mem".options || `[]`) }}'
+                operator: GreaterThan
+                value: 0

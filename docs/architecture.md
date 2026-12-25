@@ -73,12 +73,12 @@ registry, so a caller cannot spoof `environment: dev` for a prod target. Rules
 | Rule id | Enforces |
 |---|---|
 | `env-scope` | No state change against a prod target. Unconditional — not a config knob. |
-| `require-namespace-scope` | State-changing K8s actions must name their namespace (non-K8s targets exempt). |
+| `require-namespace-scope` | State-changing actions must name their namespace. Cloud-account targets are exempt; a VM group is scoped by namespace like a cluster. |
 | `namespace-scope` | The namespace must be within the target's `allowed_namespaces`. |
 | `require-chaos-namespace` | Fault injection **and load** only in `chaos-enabled=true` namespaces. |
 | `replica-cap` | Capacity actions bounded to ±`max_replica_pct_change` — direct scales AND each HPA bound (`HpaBoundsChange` reuses `ReplicaChange` per bound). |
 | `fault-duration-cap` | Faults self-revert within `max_fault_duration_seconds`. |
-| `fault-blast-radius` | A fault targets at most `max_fault_ratio` of matched pods. |
+| `fault-blast-radius` | A fault targets at most `max_fault_ratio` of matched pods (or machines). |
 | `require-ttl` | Chaos/load actions declare a bounded TTL under the ceiling. |
 | `single-experiment` | One chaos experiment at a time per target. |
 | `incident-freeze` | No state-changing action (chaos or capacity) while an alert/incident is firing. The live probe (`observe/incident.py`, shared by both runners) counts alerts firing for the namespace, excluding the kube-prometheus meta-alerts `Watchdog` and `InfoInhibitor` and `severity=info`; an alert with no severity label still freezes (fail closed). |
@@ -96,11 +96,38 @@ agent's write identity only: unscoped, the replica cap refused the cluster's
 own HorizontalPodAutoscaler a 1 → 2 scale-up during a load test, and a
 guardrail on the agent must not disable the autoscaling it is there to study.
 `revert-admissible` is deliberately engine-only: the agent's auto-revert is the
-only thing it protects.
+only thing it protects. The reverse holds for `require-registered-machines`,
+which is Kyverno-only. It refuses a `PhysicalMachineChaos` that reaches past
+the machines registered in its own namespace (`spec.address`,
+`selector.physicalMachines`, another namespace), that uses an action outside the six the composer emits, or that carries a command or
+raw stress-ng flags. RBAC cannot separate one `spec.action` from another, and
+the CRD accepts `user_defined`, which runs any command as root. The composer
+never emits these shapes, so there is nothing for an engine rule to judge. The
+policy binds every identity, because the machine fault inside a `Schedule` or
+`Workflow` is created by Chaos Mesh rather than by the agent.
+`require-local-cluster` is Kyverno-only for the same reason: it refuses
+`spec.remoteCluster` on every Chaos Mesh kind that has it, because a fault sent
+to another cluster escapes the opt-in, the caps and the environment tier it was
+judged by.
+
+**The core limits also run inside the API server.** Kyverno is a pod, and it
+can stop enforcing. Its gates fail closed while it is down, but if it has seen
+no request for about 100 seconds and then starts again, it first publishes an
+empty rule list, and until it refills it the API server admits everything
+(v1.13.4, reproduced on the kind rig). `config/policies/native/guardrails.yaml`
+repeats the namespace opt-in, blast radius, duration, remote-cluster, machine,
+runner-pod and replica limits as ValidatingAdmissionPolicies, which the API
+server evaluates itself. Both sets must agree. They need Kubernetes 1.30.
+Deletes, and the updates that undo a fault, are never matched. An earlier
+version only asked whether Kyverno's rule list was filled; it let 2 of 358
+requests through at the moment the list changed, so the limits are enforced
+directly instead. `scripts/install-cluster.sh` also runs three Kyverno
+admission pods with a disruption budget, so that one restarting does not block
+faults and HPA updates.
 
 Caps live in `config/policies/engine.yaml` (single source of truth). The Kyverno
-bundle mirrors the structural rules server-side; `tests/test_manifests.py` fails
-the build if the two drift.
+bundle and the native policies mirror the structural rules server-side; `tests/test_manifests.py` fails
+the build if they drift.
 
 ## Fault library, load, and scoring
 
@@ -133,6 +160,26 @@ The analyst scores each hypothesis over Litmus-style probe kinds — `start`
 (one-shot after recovery) — with a weighted rubric (`ProbeWeights`) whose
 default (0 / 0.6 / 0.4 / 0) pins the Phase-1 formula exactly; overall score =
 min across hypotheses, capped at 30 on abort.
+
+### VM groups
+
+A `vm_group` target is a namespace of Chaos Mesh `PhysicalMachine` objects, one
+per VM running chaosd, plus the context of the cluster whose Chaos Mesh
+drives them. `compose_for_target` sends the same `FaultSpec` to
+`compose_physicalmachinechaos` instead of the pod composers. It uses the same
+skeleton (fixed-percent, value ≤ 50, duration set, `selector.namespaces` = the
+experiment's own namespace) and sets `spec.action` and its parameter block:
+`stress-cpu`, `stress-mem`, `network-delay`, `network-loss`,
+`network-partition` or `process` (`FaultType.PROCESS_KILL`, VM-only). VM
+network faults must name an interface and one destination (IPv4 address, CIDR
+block of /8 or narrower, or hostname), because a fault on all of a machine's traffic
+would also cut off the controller that has to undo it. Pod-only fault types,
+`container_names` and `load` are refused for a VM group, and load tests and
+replica changes refuse non-Kubernetes targets. The Chaos Mesh controller calls
+chaosd on each selected machine over mTLS and undoes the fault when the
+duration ends or the CR is deleted, so the observe loop, auto-abort and
+rollback are unchanged. Setup and limits are in
+[`multi-cloud-and-vms.md`](multi-cloud-and-vms.md).
 
 ## The capacity lifecycle (Phase 3)
 
@@ -266,9 +313,21 @@ is the install and operations guide.
   pointing at a least-privilege role (documented in
   `config/rbac/00-namespace-and-serviceaccounts.yaml`), and the cluster is
   registered as a `staging` target (`examples/target-eks-staging.json`) whose
-  credential holds a role-ARN *reference*, never a key. The K8s RBAC is
-  identical on kind and EKS — only the cloud IAM edge differs. VMs via **SSM
-  Run Command with tag-scoped IAM — no SSH keys** (Phase 4).
+  credential holds a role-ARN *reference*, never a key. AKS and GKE targets
+  carry `azure_client_id` / `gcp_service_account` the same way, and a target
+  cannot carry another cloud's identity. The K8s RBAC is identical on kind,
+  EKS, AKS and GKE; only the cloud IAM edge differs.
+- **A target is bound to its cluster.** It records the kubeconfig context that
+  reaches it, and a `--context` naming another cluster is refused, so a
+  target's tier and namespace scope are never applied to a different cluster.
+- **VMs: chaosd over mTLS, no SSH and no cloud API.** chaosd on each VM accepts
+  only clients holding a certificate from the cluster's chaosd CA (its
+  plain-HTTP port serves no faults and `install-chaosd.sh` blocks it). An
+  operator registers each machine as a `PhysicalMachine`; the experimenter can
+  create `physicalmachinechaos` in labelled namespaces and holds the
+  cluster-wide `use` verb that Chaos Mesh's own admission webhook requires
+  (`config/rbac/04-experimenter-machines.yaml`), but it cannot write
+  `physicalmachines`, so it cannot add a machine to its own scope.
 - **Kyverno admission policies** replace the human approval gate for autonomous
   runs — the machine-speed second signer at the cluster boundary.
 - **Environment scoping is the autonomy boundary.** prod is excluded by separate

@@ -3,6 +3,16 @@
     resources: ["podchaos", "networkchaos", "stresschaos", "iochaos", "dnschaos",
                 "httpchaos", "timechaos", "schedules", "workflows"]
     verbs: ["create", "get", "list", "watch", "delete"]
+  # VM-group faults, admission-gated by require-chaos-namespace AND
+  # require-registered-machines (config/policies/kyverno/chaos/): only machines
+  # an operator registered as PhysicalMachine objects in THIS namespace, and
+  # only the faults chaosagent composes. RBAC cannot tell one spec.action from
+  # another, and the CRD accepts ones that run a command as root on the machine
+  # (user_defined), so never apply this grant without that policy. The agent
+  # cannot register machines itself — no physicalmachines write.
+  - apiGroups: ["chaos-mesh.org"]
+    resources: ["physicalmachinechaos"]
+    verbs: ["create", "get", "list", "watch", "delete"]
   # LitmusChaos faults, admission-gated by require-chaos-namespace-litmus
   # (config/policies/kyverno/chaos/). The gate ships with this grant — apply the
   # policy first, or a Litmus fault could land in a non-opted-in namespace.

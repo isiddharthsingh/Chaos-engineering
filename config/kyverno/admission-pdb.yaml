@@ -1,0 +1,21 @@
+# Keeps Kyverno's admission controller answering while nodes are drained or
+# upgraded: at most one of its pods may be evicted at a time.
+#
+# Why it matters: Kyverno's gates fail closed. With no admission pod left, every
+# fault is refused and so is every HorizontalPodAutoscaler update in the
+# cluster, the agent's or not. scripts/install-cluster.sh applies this together
+# with three replicas, so one pod going away never leaves zero.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kyverno-admission-controller
+  namespace: kyverno
+  labels:
+    app.kubernetes.io/part-of: chaosagent
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: admission-controller
+      app.kubernetes.io/instance: kyverno
+      app.kubernetes.io/part-of: kyverno
